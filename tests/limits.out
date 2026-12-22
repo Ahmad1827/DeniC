@@ -1,0 +1,14 @@
+800
+0
+100 800
+mx = 100, asked to be 50 on line 10, but stopped by the limit hx <= 800 (line 9)
+2 10 5
+I = 2, asked to be 100 on line 18, but stopped by the limit V <= 10 (line 15)
+0
+20
+50
+p = 50, from the wish p == mouse (line 24), but stopped by the limit p <= 50 (line 23)
+  mouse = 90, set on line 28
+7 90
+5
+9

@@ -27,3 +27,5 @@ Num dn_num_parse(const char *s);
 char *dn_real_text(double x);
 char *dn_text_of(const void *slot, const char *desc);
 bool dn_close(double a, double b);
+Num dn_num_of_real(double x);
+char *dn_concat(const char *a, const char *b);

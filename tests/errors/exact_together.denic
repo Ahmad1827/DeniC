@@ -1,0 +1,4 @@
+var x, y: num
+bond x * x + y == 3
+bond x == y
+print(x)

@@ -1,0 +1,23 @@
+var c, f: num
+bond f == c * 9/5 + 32
+c = 1
+c = 100
+why f
+var x, y, s: num
+bond x + y == s
+why x
+bond x - y == 2
+s = 10
+why x
+why s
+remember var m = 1
+m = 2
+why m
+let k = 3
+var z, w: num
+bond z == w * k
+w = 2
+why z
+fn g() { c = 5
+  why c }
+g()

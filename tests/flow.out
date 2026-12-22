@@ -1,0 +1,9 @@
+95.1 -9.8 100
+pos = 95.1, moved by pos' == vel (line 3) as time flowed on line 5
+  vel = -9.8, moved by vel' == -9.8 (line 4) as time flowed on line 5
+  before that it was 95.19751, from pos' == vel (line 3)
+98.775 -4.9
+2.71828182844 true 1
+1000000
+true (-1.00000000001, 1.88922257467e-13)
+0

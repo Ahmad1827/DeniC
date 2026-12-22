@@ -1,0 +1,19 @@
+remember 5 var x = 0
+for i in 1..23 { x = i; imagine { rewind x by 3
+ x = 100
+ x = 101
+ for j in 1..12 { x = j } } }
+print(x, x.history)
+imagine { rewind x by 2
+ x = 50
+ keep }
+print(x.history)
+imagine { x = 7
+ rewind x by 3
+ x = 8 }
+print(x.history)
+rewind x by 2
+x = 60
+imagine { x = 1 }
+x = 61
+print(x.history)

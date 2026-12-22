@@ -9,7 +9,8 @@
 #include <sys/stat.h>
 
 // A struct or enum value is an array of slots: slot 0 holds the variant number, then the fields.
-typedef struct { const char *name; int n; const char **fields, **descs; } Variant;
+typedef struct { void *rule; const int *fields; int n; } FieldRule;   // a bond between fields, see bond.c
+typedef struct { const char *name; int n; const char **fields, **descs; FieldRule *rules; int nrules; int64_t bonded; } Variant;
 typedef struct { Variant *v; int n; } TypeInfo;
 static TypeInfo *types;
 static int ntypes;
@@ -25,7 +26,7 @@ void dn_type_add(int type, const char *variant, const char *field, const char *d
     TypeInfo *t = &types[type];
     if (!field) {
         t->v = realloc(t->v, sizeof(Variant) * (size_t)(t->n + 1));
-        t->v[t->n++] = (Variant){variant, 0, NULL, NULL};
+        t->v[t->n++] = (Variant){.name = variant};
         return;
     }
     Variant *v = &t->v[t->n - 1];
@@ -127,7 +128,7 @@ bool dn_eq(const void *a, const void *b, const char *desc) {
         return true;
     }
     const Slot *x = a, *y = b;
-    if (x[0].n.n != y[0].n.n) return false;
+    if (x[0].n.n != y[0].n.n || (uint32_t)x[0].n.d != (uint32_t)y[0].n.d) return false;   // low half: fields without a value
     Variant *v = variant_of(x, desc);
     for (int i = 0; i < v->n; i++) if (!slot_eq(&x[i + 1], &y[i + 1], v->descs[i])) return false;
     return true;
@@ -135,6 +136,7 @@ bool dn_eq(const void *a, const void *b, const char *desc) {
 static bool slot_eq(const void *a, const void *b, const char *desc) {
     return is_ref(*desc) ? dn_eq(*(void *const *)a, *(void *const *)b, desc) : slot_cmp(a, b, *desc) == 0;
 }
+void dn_struct_made(Slot *s, const char *desc, int64_t given);   // bond.c
 void dn_zero(void *slot, const char *desc) {
     switch (*desc) {
         case 'n': *(Num *)slot = (Num){0, 1}; break;
@@ -150,6 +152,7 @@ void dn_zero(void *slot, const char *desc) {
             Slot *s = dn_struct(v->n);
             s[0].n = (Num){0, 1};
             for (int i = 0; i < v->n; i++) dn_zero(&s[i + 1], v->descs[i]);
+            if (v->nrules) dn_struct_made(s, desc, 0);
             *(Slot **)slot = s;
         }
     }
@@ -159,7 +162,7 @@ static char *struct_text(const Slot *s, const char *desc) {
     Variant *v = variant_of(s, desc);
     if (!v->n) return (char *)v->name;
     char **p = dn_alloc(8 * (size_t)v->n, true);
-    for (int i = 0; i < v->n; i++) p[i] = dn_concat(dn_concat(v->fields[i], ": "), dn_text_of(&s[i + 1], v->descs[i]));
+    for (int i = 0; i < v->n; i++) p[i] = dn_concat(dn_concat(v->fields[i], ": "), (s[0].n.d >> (i + 1)) & 1 ? "?" : dn_text_of(&s[i + 1], v->descs[i]));
     return joined(dn_concat(v->name, "("), ")", p, v->n);
 }
 static char *map_text(const Map *m, const char *desc) {

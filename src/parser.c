@@ -286,6 +286,52 @@ static Stmt *if_stmt(void) {
     else t = k;
     return s;
 }
+// These words only mean something special at the start of a statement, so they still work as names.
+static bool word(const char *s) {
+    if (t->kind != T_ID || strcmp(t->s, s)) return false;
+    Token *k = t + 1;
+    if (!strcmp(s, "imagine")) { while (k->kind == T_NL) k++; return k->kind == T_OP && !strcmp(k->s, "{"); }
+    if (!strcmp(s, "keep")) return k->kind == T_NL || (k->kind == T_OP && !strcmp(k->s, "}"));
+    if (k->kind == T_ID) return true;
+    return !strcmp(s, "flow") && (k->kind == T_NUM || (k->kind == T_OP && (!strcmp(k->s, "-") || (!strcmp(k->s, "(") && !k->tight))));
+}
+static char *source_from(Token *first) {   // the rest of the line, for messages
+    Token *last = t - 1;
+    const char *q = sources[first->pos.file].text; int l = 1;
+    while (l < first->pos.line) if (*q++ == '\n') l++;
+    q += first->pos.col - 1;
+    size_t len = strcspn(q, "\n;");
+    if (last->pos.line == first->pos.line) len = (size_t)(last->pos.col - first->pos.col) + strlen(last->s) + (size_t)last->primes;
+    while (len && (q[len - 1] == ' ' || q[len - 1] == '\r' || q[len - 1] == '\t')) len--;
+    return fmt_str("%.*s", (int)len, q);
+}
+static Stmt *bond_part(Pos p, BondKind k, Expr *a, Expr *b, char *text) {
+    Stmt *s = new_stmt(S_BOND);
+    s->pos = p; s->op = (int)k; s->a = a; s->b = b; s->text = text;
+    return s;
+}
+static Stmt *bond(bool wish) {   // after the word `bond` or `wish`
+    Pos start = t[-1].pos, p = t->pos;
+    Token *first = t;
+    Expr *e = expr();
+    char *text = source_from(first);
+    if (e->kind == E_BIN && e->op == OP_EQ) {
+        if (wish && (e->a->kind != E_ID || e->a->primes)) error_at(p, "a wish is about one variable, for example: wish x == target");
+        return bond_part(start, wish ? BOND_WISH : e->a->kind == E_ID && e->a->primes ? BOND_RATE : BOND_EQUAL, e->a, e->b, text);
+    }
+    if (wish) error_at(p, "a wish is an equation for one variable, for example: wish x == target");
+    Stmt *head = NULL, **end = &head;
+    int n = e->kind == E_CHAIN ? e->n - 1 : e->kind == E_BIN && e->op >= OP_LT && e->op <= OP_GE ? 1 : 0;
+    if (!n) error_at(p, "a bond is an equation or a limit, for example: bond f == c * 9/5 + 32, or bond 0 <= x <= 10");
+    for (int i = 0; i < n; i++) {
+        int op = e->kind == E_CHAIN ? e->ops[i] : e->op;
+        Expr *a = e->kind == E_CHAIN ? e->args[i] : e->a, *b = e->kind == E_CHAIN ? e->args[i + 1] : e->b;
+        if (op != OP_LE && op != OP_GE) error_at(p, "a limit uses <= or >=, so that there is a last value still allowed");
+        *end = bond_part(start, BOND_LIMIT, op == OP_LE ? a : b, op == OP_LE ? b : a, text);
+        end = &(*end)->other;
+    }
+    return head;
+}
 static Stmt *stmt(void) {
     Stmt *s = new_stmt(S_EXPR);
     if (is("remember") || is("var")) {
@@ -307,22 +353,10 @@ static Stmt *stmt(void) {
         if (s->n > 1) error_at(s->npos[1], "let defines one name at a time");
         if (accept(":")) s->type = type();
         expect("="); skip_nl(); s->a = expr();
-    } else if (accept("bond")) {
-        s->kind = S_BOND;
-        Pos p = t->pos;
-        Token *first = t;
-        Expr *e = expr();
-        if (e->kind != E_BIN || e->op != OP_EQ) error_at(p, "a bond is an equation, for example: bond f == c * 9/5 + 32");
-        s->a = e->a; s->b = e->b;
-        // keep the source text for messages
-        const char *q = sources[p.file].text; int l = 1;
-        while (l < first->pos.line) if (*q++ == '\n') l++;
-        q += first->pos.col - 1;
-        size_t len = strcspn(q, "\n;");
-        const char *cm = strstr(q, "//");
-        if (cm && (size_t)(cm - q) < len) len = (size_t)(cm - q);
-        while (len && (q[len - 1] == ' ' || q[len - 1] == '\r' || q[len - 1] == '\t')) len--;
-        s->text = fmt_str("%.*s", (int)len, q);
+    } else if (is("bond") || word("wish")) {
+        bool wish = !is("bond");
+        t++;
+        s = bond(wish);
     } else if (is("if")) return if_stmt();
     else if (accept("while")) { s->kind = S_WHILE; s->a = expr(); s->body = block(); return s; }
     else if (accept("for")) { s->kind = S_FOR; names(s); expect("in"); s->a = expr(); s->body = block(); return s; }
@@ -330,6 +364,17 @@ static Stmt *stmt(void) {
     else if (accept("return")) { s->kind = S_RETURN; if (t->kind != T_NL && !is("}")) s->a = expr(); }
     else if (accept("break")) s->kind = S_BREAK;
     else if (accept("continue")) s->kind = S_CONTINUE;
+    else if (word("flow")) { s->kind = S_FLOW; t++; s->a = expr(); }
+    else if (word("why")) { s->kind = S_WHY; t++; names(s); }
+    else if (word("keep")) { s->kind = S_KEEP; t++; }
+    else if (word("imagine")) {
+        s->kind = S_IMAGINE; t++;
+        s->body = block();
+        Token *k = t;
+        skip_nl();
+        if (accept("else")) s->other = block(); else t = k;
+        return s;
+    }
     else if (accept("rewind")) { s->kind = S_REWIND; names(s); if (accept("by")) s->a = expr(); }
     else if (is("match")) {
         s->kind = S_MATCH; t++;
@@ -406,12 +451,25 @@ static void variant(TypeDef *d, char *name, Pos p, const char *close) {
     VariantDef v = {.pos = p, .name = name};
     int nt = 0;
     for (skip_nl(); !is(close); skip_nl()) {
-        Pos q = t->pos;
-        char *f = ident("a field name");
-        for (int i = 0; i < v.n; i++) if (!strcmp(v.fields[i], f)) error_at(q, "two fields are both called %s", f);
-        expect(":");
-        TypeRef *r = type();
-        PUSH(v.fields, v.n, f); PUSH(v.types, nt, r);
+        if (is("bond") || word("wish")) {
+            bool wish = !is("bond");
+            if (d->is_enum) error_at(t->pos, "bonds only work inside structs, not enums");
+            t++;
+            Stmt **end = &d->bonds;
+            while (*end) end = &(*end)->other;
+            *end = bond(wish);
+        } else {
+            int first = v.n;
+            do {      // r, area: real
+                Pos q = t->pos;
+                char *f = ident("a field name");
+                for (int i = 0; i < v.n; i++) if (!strcmp(v.fields[i], f)) error_at(q, "two fields are both called %s", f);
+                PUSH(v.fields, v.n, f);
+            } while (accept(","));
+            expect(":");
+            TypeRef *r = type();
+            for (int i = first; i < v.n; i++) PUSH(v.types, nt, r);
+        }
         if (!accept(",") && t->kind != T_NL && !is(close)) error_at(t->pos, "I didn't expect '%s' here", t->s);
     }
     t++;

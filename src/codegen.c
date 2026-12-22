@@ -68,11 +68,12 @@ static int stride(Type *t) { return t->k == K_NUM || t->k == K_VEC2 || t->k == K
 
 // ---------- symbols and function context ----------
 typedef enum { Y_VALUE, Y_MEM, Y_CELL } SymKind;
-typedef struct Sym { SymKind kind; char *name; Type *t; V v; bool constant, remember; int block; struct Sym *next; } Sym;
+typedef struct Sym { SymKind kind; char *name; Type *t; V v; bool constant, remember, flows; int block; struct Sym *next; } Sym;
 typedef struct NameList { const char *name; struct NameList *next; } NameList;
 typedef struct {
     V fn; Type *ret; Sym *scope; int block; bool top, lines; Pos pos;
     BB brk, cont; NameList *bonded; BB at;
+    struct Imagined *imagined, *outside;   // the innermost `imagine`, and the one around the current loop
 } Ctx;
 static Ctx cx;
 static Sym *globals;
@@ -410,6 +411,7 @@ static int field_index(Type *t, const char *f, Pos p) {
     for (int i = 0; i < v->n; i++) if (!strcmp(v->fields[i], f)) return i;
     error_at(p, "%s has no field called '%s'", t->name, f);
 }
+static bool bonded_struct(Type *t) { return t->k == K_STRUCT && t->def->bonds; }
 static VariantDef *find_variant(const char *n, Type **t, int *index) {
     for (TypeDef *d = prog->types; d; d = d->next)
         for (int i = 0; i < d->n; i++) if (!strcmp(d->v[i].name, n)) { *t = d->cg; *index = i; return &d->v[i]; }
@@ -431,12 +433,18 @@ static Val construct(VariantDef *d, Type *t, int index, Expr *e) {   // e is the
         Type *ft = resolve(d->types[k], false);
         v[k] = own(as(e->args[i], ft), ft, e->args[i]);
     }
-    if (!named && n != d->n) error_at(e ? e->pos : d->pos, "%s has %d field%s, but got %d value%s", d->name, d->n, d->n == 1 ? "" : "s", n, n == 1 ? "" : "s");
+    bool bonded = bonded_struct(t);     // fields left out are worked out from the bonds
+    if (!named && n != d->n && !(bonded && n < d->n)) error_at(e ? e->pos : d->pos, "%s has %d field%s, but got %d value%s", d->name, d->n, d->n == 1 ? "" : "s", n, n == 1 ? "" : "s");
     V p = RT("dn_struct", ci32(d->n));
     LLVMBuildStore(B, num_const(index, 1), p);
     for (int i = 0; i < d->n; i++) {
         V at_ = offset(p, 16L * (i + 1));
         if (v[i]) LLVMBuildStore(B, v[i], at_); else RT("dn_zero", at_, cstr(resolve(d->types[i], false)->desc));
+    }
+    if (bonded) {
+        long given = 0;
+        for (int i = 0; i < d->n; i++) if (v[i]) given |= 1l << i;
+        RT("dn_struct_made", p, cstr(t->desc), ci(given));
     }
     return (Val){t, p};
 }
@@ -531,6 +539,7 @@ static Val gen_field(Expr *e) {
     if (a.t->k == K_STRUCT) {
         int i = field_index(a.t, f, e->pos);
         Type *t = resolve(a.t->def->v[0].types[i], false);
+        if (bonded_struct(a.t)) RT("dn_field_check", a.v, ci32(i), cstr(f));
         return (Val){t, load(t->ll, offset(a.v, 16L * (i + 1)))};
     }
     if (a.t->k == K_MAP && !strcmp(f, "len")) return (Val){&NUM, int_num(load(i64, a.v))};
@@ -631,7 +640,7 @@ static Val gen(Expr *e, Type *want) {
 }
 
 // ---------- changing variables ----------
-typedef struct { V addr, temp; Type *t; Sym *root; } Place;
+typedef struct { V addr, temp; Type *t; Sym *root; struct { V s; Type *t; int field; } in[16]; int nin; } Place;   // in: structs with bonds on the way
 static Sym *root_of(Expr *e) {
     Expr *r = e;
     while (r->kind == E_INDEX || r->kind == E_FIELD) r = r->a;
@@ -641,14 +650,19 @@ static Sym *root_of(Expr *e) {
     if (s->constant) error_at(r->pos, "%s can't be changed; only variables declared with var can", r->s);
     return s;
 }
-static V address(Expr *e, V root, Sym *s, Type **t) {
+static V address(Expr *e, V root, Sym *s, Type **t, Place *p) {
     if (e->kind == E_ID) { *t = s->t; return root; }
-    V a = address(e->a, root, s, t);
+    V a = address(e->a, root, s, t, p);
     if (e->kind == E_FIELD) {
         if ((*t)->k == K_STRUCT) {
             int i = field_index(*t, e->s, e->pos);
+            V at_ = load(ptr, a);
+            if (bonded_struct(*t)) {
+                if (p->nin == 16) error_at(e->pos, "this is nested too deeply");
+                p->in[p->nin].s = at_; p->in[p->nin].t = *t; p->in[p->nin++].field = i;
+            }
             *t = resolve((*t)->def->v[0].types[i], false);
-            return offset(load(ptr, a), 16L * (i + 1));
+            return offset(at_, 16L * (i + 1));
         }
         if ((*t)->k == K_VEC2 && (!strcmp(e->s, "x") || !strcmp(e->s, "y"))) { *t = &REAL; return offset(a, e->s[0] == 'y' ? 8 : 0); }
         error_at(e->pos, ".%s of %s can't be changed", e->s, (*t)->name);
@@ -668,11 +682,12 @@ static Place open_place(Expr *e, bool overwrite) {
     if (p.root->kind == Y_CELL) {   // work on a copy, then assign it as a whole
         p.temp = alloca_(tnum);
         if (e->kind != E_ID || !overwrite) LLVMBuildStore(B, copy_val(read_sym(p.root), p.root->t), p.temp);
-        p.addr = address(e, p.temp, p.root, &p.t);
-    } else p.addr = address(e, p.root->v, p.root, &p.t);
+        p.addr = address(e, p.temp, p.root, &p.t, &p);
+    } else p.addr = address(e, p.root->v, p.root, &p.t, &p);
     return p;
 }
-static void close_place(Place p, V keep, int nkeep) {
+static void close_place(Place p, V keep, int nkeep, long fields) {   // fields: which fields of the innermost struct stay the same
+    for (int i = p.nin; i-- > 0; fields = 0) RT("dn_struct_set", p.in[i].s, cstr(p.in[i].t->desc), ci32(p.in[i].field), ci(fields));
     if (p.temp) RT("dn_cell_set", p.root->v, p.temp, keep ? keep : LLVMConstNull(ptr), ci32(nkeep));
 }
 
@@ -1198,7 +1213,7 @@ static Val gen_call(Expr *e, Type *want) {
             if (p.t->k != K_LIST) error_at(e->pos, "push needs a list, but this is %s", p.t->name);
             V x = own(coerce(v, p.t->elem, e->args[0]->pos), p.t->elem, e->args[0]);
             LLVMBuildStore(B, x, RT("dn_list_push", load(ptr, p.addr), cstr(p.t->desc + 1)));
-            close_place(p, NULL, 0);
+            close_place(p, NULL, 0, 0);
             return (Val){&NONE, NULL};
         }
         if (!strcmp(m, "pop")) {
@@ -1206,7 +1221,7 @@ static Val gen_call(Expr *e, Type *want) {
             Place p = open_place(obj, false);
             if (p.t->k != K_LIST) error_at(e->pos, "pop needs a list, but this is %s", p.t->name);
             V x = load(p.t->elem->ll, RT("dn_list_pop", load(ptr, p.addr), cstr(p.t->desc + 1)));
-            close_place(p, NULL, 0);
+            close_place(p, NULL, 0, 0);
             return (Val){p.t->elem, x};
         }
         if (!strcmp(m, "remove")) {
@@ -1215,7 +1230,7 @@ static Val gen_call(Expr *e, Type *want) {
             if (p.t->k == K_MAP) RT("dn_map_remove", load(ptr, p.addr), slot_of(as(e->args[0], p.t->key)), cstr(p.t->desc));
             else if (p.t->k == K_LIST) RT("dn_list_remove", load(ptr, p.addr), as_int(e->args[0]), cstr(p.t->desc + 1));
             else error_at(e->pos, "remove needs a list or a map, but this is %s", p.t->name);
-            close_place(p, NULL, 0);
+            close_place(p, NULL, 0, 0);
             return (Val){&NONE, NULL};
         }
         // x.f(a) is another way to write f(x, a)
@@ -1254,8 +1269,15 @@ static void collect_ids(Expr *e, NameList **l) {
 static void find_bonded(Stmt *s, NameList **l) {
     if (!s) return;
     if (s->kind == S_BOND) { collect_ids(s->a, l); collect_ids(s->b, l); }
+    if (s->kind == S_WHY) for (int i = 0; i < s->n; i++) { Expr id = {.kind = E_ID, .s = s->names[i]}; collect_ids(&id, l); }
     find_bonded(s->body, l); find_bonded(s->other, l);
     for (int i = 0; i < s->nlist; i++) find_bonded(s->list[i], l);
+}
+static void find_why(Stmt *s, NameList **l) {   // variables explained inside functions
+    if (!s) return;
+    if (s->kind == S_WHY) find_bonded(s, l);
+    find_why(s->body, l); find_why(s->other, l);
+    for (int i = 0; i < s->nlist; i++) find_why(s->list[i], l);
 }
 static bool in_list(NameList *l, const char *n) { for (; l; l = l->next) if (!strcmp(l->name, n)) return true; return false; }
 
@@ -1325,10 +1347,73 @@ static V solver(Stmt *s, Sym **v, int n, int k, int method) {
     trying = outer;
     return fn;
 }
+// Compiles the parts of a bond. v: its variables; out: the arguments shared by dn_bond and dn_type_bond.
+static void compile_bond(Stmt *s, Sym **v, int n, V out[9]) {
+    bool rate = s->op == BOND_RATE, limit = s->op == BOND_LIMIT;
+    int lhs = -1;
+    if (s->a->kind == E_ID) for (int i = 0; i < n; i++) if (!strcmp(s->a->s, v[i]->name)) lhs = i;
+    V check = LLVMConstNull(ptr), resid = check;
+    int kind = 0;
+    if (rate) {
+        if (s->a->primes > 1) error_at(s->a->pos, "bonds describe how fast a variable changes; for %s'' use two: bond %s' == speed and bond speed' == ...", s->a->s, s->a->s);
+        if (lhs < 0 || v[lhs]->kind != Y_CELL) error_at(s->a->pos, "%s must be a variable declared with var", s->a->s);
+        Type *t = v[lhs]->t;
+        if (t->k != K_REAL && t->k != K_VEC2 && t->k != K_COMPLEX) error_at(s->a->pos, "%s is %s, but only real, vec2 and complex variables can move with time", s->a->s, t->name);
+        if (v[lhs]->flows) error_at(s->a->pos, "%s' already has a bond", s->a->s);
+        v[lhs]->flows = true;
+        kind = t->desc[0];
+        resid = LLVMAddFunction(M, "speed", LLVMFunctionType(tvoid, (LT[]){ptr, ptr}, 2, false));
+        Ctx old = enter(resid, &NONE);
+        bind(v, n, LLVMGetParam(resid, 0), -1, NULL);
+        LLVMBuildStore(B, as(s->b, t), LLVMGetParam(resid, 1));
+        LLVMBuildRetVoid(B);
+        leave(old);
+    } else {
+        // Check function first: it also reports type errors in the equation.
+        check = bond_fn("holds", i1);
+        LLVMAddAttributeAtIndex(check, 0, LLVMCreateEnumAttribute(C, LLVMGetEnumAttributeKindForName("zeroext", 7), 0));
+        Ctx old = enter(check, &BOOL);
+        bind(v, n, LLVMGetParam(check, 0), -1, NULL);
+        Val a = value(s->a, NULL), b = value(s->b, NULL);
+        bool scalar = is_scalar(a.t) && is_scalar(b.t), exact = a.t->k == K_NUM && b.t->k == K_NUM;
+        if (limit && !scalar) error_at(s->pos, "a limit works between numbers, not %s and %s", a.t->name, b.t->name);
+        V ok = close_to(a, b, s->pos);
+        if (limit) ok = LLVMBuildOr(B, ok, compare(OP_LE, a, b, s->pos), "");
+        LLVMBuildRet(B, ok);
+        leave(old);
+        if (s->op == BOND_EQUAL && scalar) {
+            kind = exact ? 'n' : 'r';
+            resid = LLVMAddFunction(M, "residual", LLVMFunctionType(tvoid, (LT[]){ptr, ptr}, 2, false));
+            old = enter(resid, &NONE);
+            bind(v, n, LLVMGetParam(resid, 0), -1, NULL);
+            LLVMBuildStore(B, residual(s, exact ? &NUM : &REAL), LLVMGetParam(resid, 1));
+            LLVMBuildRetVoid(B);
+            leave(old);
+        }
+    }
+    V *solve = xalloc(sizeof(V) * (size_t)n);
+    for (int i = 0; i < n; i++) {
+        solve[i] = NULL;
+        if (v[i]->kind == Y_CELL && !rate && (s->op != BOND_WISH || i == lhs)) {
+            solve[i] = solver(s, v, n, i, 0);
+            if (!solve[i]) solve[i] = solver(s, v, n, i, 1);
+        }
+        if (!solve[i]) solve[i] = LLVMConstNull(ptr);
+    }
+    if (s->op == BOND_WISH) {
+        if (lhs < 0 || v[lhs]->kind != Y_CELL) error_at(s->a->pos, "%s must be a variable declared with var", s->a->s);
+        if (LLVMIsNull(solve[lhs])) error_at(s->pos, "I can't work out %s from this wish", s->a->s);
+    }
+    V table = LLVMAddGlobal(M, LLVMArrayType2(ptr, (unsigned)n), "solvers");
+    LLVMSetInitializer(table, LLVMConstArray2(ptr, solve, (unsigned)n));
+    LLVMSetLinkage(table, LLVMInternalLinkage);
+    V all[] = {ci32(n), table, check, resid, ci32(s->op), ci32(kind), ci32(lhs), ci32(s->pos.line), cstr(s->text)};
+    memcpy(out, all, sizeof all);
+}
 static void gen_bond(Stmt *s) {
     NameList *ids = NULL;
     collect_ids(s->a, &ids); collect_ids(s->b, &ids);
-    Sym *v[64]; int n = 0, lhs = -1, free = 0;
+    Sym *v[64]; int n = 0, free = 0;
     for (NameList *l = ids; l; l = l->next) {
         Sym *y = lookup(l->name);
         if (!y) continue;    // pi, e, or an error reported below
@@ -1339,37 +1424,137 @@ static void gen_bond(Stmt *s) {
         } else if (!y->constant) error_at(s->pos, "%s can't be used in this bond", y->name);
         v[n++] = y;
     }
-    // Check function first: it also reports type errors in the equation.
-    V check = bond_fn("holds", i1);
-    LLVMAddAttributeAtIndex(check, 0, LLVMCreateEnumAttribute(C, LLVMGetEnumAttributeKindForName("zeroext", 7), 0));
-    Ctx old = enter(check, &BOOL);
-    bind(v, n, LLVMGetParam(check, 0), -1, NULL);
-    Val a = value(s->a, NULL), b = value(s->b, NULL);
-    LLVMBuildRet(B, close_to(a, b, s->pos));
-    leave(old);
+    V a[10];
+    compile_bond(s, v, n, a + 1);
     if (!free) error_at(s->pos, "a bond needs at least one variable declared with var");
-    V *solve = xalloc(sizeof(V) * (size_t)n);
-    V arr = alloca_(LLVMArrayType2(ptr, (unsigned)n));
+    V arr = a[0] = alloca_(LLVMArrayType2(ptr, (unsigned)n));
     for (int i = 0; i < n; i++) {
         V cell = v[i]->v;
-        solve[i] = NULL;
-        if (v[i]->kind == Y_CELL) {
-            solve[i] = solver(s, v, n, i, 0);
-            if (!solve[i]) solve[i] = solver(s, v, n, i, 1);
-            if (s->a->kind == E_ID && !strcmp(s->a->s, v[i]->name)) lhs = i;
-        } else {
-            V slot = alloca_(tnum);
-            LLVMBuildStore(B, read_sym(v[i]), slot);
+        if (v[i]->kind != Y_CELL) {
+            V slot = slot_of(read_sym(v[i]));
             cell = alloca_(tcell);
-            RT("dn_const_cell", cell, slot);
+            RT("dn_const_cell", cell, slot, cstr(v[i]->name), cstr(v[i]->t->desc));
         }
-        if (!solve[i]) solve[i] = LLVMConstNull(ptr);
         LLVMBuildStore(B, cell, offset(arr, 8L * i));
     }
-    V table = LLVMAddGlobal(M, LLVMArrayType2(ptr, (unsigned)n), "solvers");
-    LLVMSetInitializer(table, LLVMConstArray2(ptr, solve, (unsigned)n));
-    LLVMSetLinkage(table, LLVMInternalLinkage);
-    RT("dn_bond", arr, ci32(n), table, check, ci32(lhs), ci32(s->pos.line), cstr(s->text));
+    call_rt("dn_bond", 10, a);
+}
+static void register_bonds(TypeDef *d, int id) {    // bonds inside a struct: their variables are its fields
+    VariantDef *f = &d->v[0];
+    if (d->bonds && f->n > 30) error_at(d->pos, "a struct with bonds can have at most 30 fields");
+    for (Stmt *s = d->bonds; s; s = s->other) {
+        if (s->op == BOND_RATE) error_at(s->pos, "time only moves whole variables, so this bond belongs outside of the struct");
+        NameList *ids = NULL;
+        collect_ids(s->a, &ids); collect_ids(s->b, &ids);
+        Sym *v[64]; V index[64]; int n = 0;
+        for (NameList *l = ids; l; l = l->next) {
+            int k = 0;
+            while (k < f->n && strcmp(f->fields[k], l->name)) k++;
+            if (k == f->n) {
+                Type *t; int i;
+                if (strcmp(l->name, "pi") && strcmp(l->name, "tau") && strcmp(l->name, "e") && strcmp(l->name, "i") && !find_variant(l->name, &t, &i))
+                    error_at(s->pos, "%s has no field called '%s'; a bond in a struct can only use its own fields", d->name, l->name);
+                continue;
+            }
+            v[n] = xalloc(sizeof(Sym));
+            *v[n] = (Sym){.kind = Y_CELL, .name = f->fields[k], .t = resolve(f->types[k], false)};
+            index[n++] = ci32(k);
+        }
+        if (!n) error_at(s->pos, "this bond doesn't use any field");
+        V a[11] = {ci32(id)};
+        compile_bond(s, v, n, a + 2);
+        a[1] = LLVMAddGlobal(M, LLVMArrayType2(i32, (unsigned)n), "fields");
+        LLVMSetInitializer(a[1], LLVMConstArray2(i32, index, (unsigned)n));
+        LLVMSetLinkage(a[1], LLVMInternalLinkage);
+        call_rt("dn_type_bond", 11, a);
+    }
+}
+
+// ---------- time, reasons and imagined futures ----------
+static void gen_flow(Stmt *s) {
+    V dt = as(s->a, &REAL);
+    int n = 0;
+    Sym *from[] = {cx.scope, globals};
+    for (int i = 0; i < 2; i++) for (Sym *y = from[i]; y; y = y->next) n += y->flows;
+    if (!n) error_at(s->pos, "nothing here moves with time; first say how something changes, for example: bond x' == speed");
+    V arr = alloca_(LLVMArrayType2(ptr, (unsigned)n));
+    int k = 0;
+    for (int i = 0; i < 2; i++) for (Sym *y = from[i]; y; y = y->next) if (y->flows) LLVMBuildStore(B, y->v, offset(arr, 8L * k++));
+    RT("dn_flow", arr, ci32(n), dt);
+}
+static void gen_why(Stmt *s) {
+    for (int i = 0; i < s->n; i++) {
+        Sym *y = lookup(s->names[i]);
+        if (!y) error_at(s->npos[i], "I don't know '%s'", s->names[i]);
+        if (y->kind != Y_CELL) error_at(s->npos[i], "why explains variables declared with var, but %s never changes", s->names[i]);
+        RT("dn_why", y->v);
+    }
+}
+typedef struct Imagined { V future; struct Imagined *outer; } Imagined;
+static void leave_futures(Imagined *until) { for (Imagined *f = cx.imagined; f != until; f = f->outer) RT("dn_imagine_end", f->future); }
+// Names the block may change, and whether it calls functions that may change any global.
+static void changed_in(Expr *e, NameList **l, bool *calls) {
+    if (!e) return;
+    if (e->kind == E_CALL) {
+        if (e->a->kind == E_FIELD && (!strcmp(e->a->s, "push") || !strcmp(e->a->s, "pop") || !strcmp(e->a->s, "remove"))) {
+            Expr *r = e->a->a;
+            while (r->kind == E_INDEX || r->kind == E_FIELD) r = r->a;
+            if (r->kind == E_ID) collect_ids(r, l);
+        } else if (e->a->s) { Func *f = find_func(e->a->s); *calls |= f && f->kind == F_FN; }
+        for (int i = 0; i < e->n; i++) if (e->args[i]->kind == E_ID) { Func *f = find_func(e->args[i]->s); *calls |= f && f->kind == F_FN; }
+    }
+    changed_in(e->a, l, calls); changed_in(e->b, l, calls); changed_in(e->c, l, calls);
+    for (int i = 0; i < e->n; i++) changed_in(e->args[i], l, calls);
+}
+static void changed_by(Stmt *s, NameList **l, bool *calls) {
+    if (!s) return;
+    if (s->kind == S_SET) { Expr *r = s->a; while (r->kind == E_INDEX || r->kind == E_FIELD) r = r->a; if (r->kind == E_ID) collect_ids(r, l); }
+    changed_in(s->a, l, calls); changed_in(s->b, l, calls);
+    changed_by(s->body, l, calls); changed_by(s->other, l, calls);
+    for (int i = 0; i < s->nlist; i++) changed_by(s->list[i], l, calls);
+}
+static void gen_block(Stmt *b);
+static void gen_imagine(Stmt *s) {
+    NameList *names = NULL; bool calls = false;
+    changed_by(s->body, &names, &calls);
+    Sym *from[] = {cx.scope, globals}, **save = NULL;
+    int n = 0;
+    for (int round = 0; round < 2; round++) {
+        if (round) save = xalloc(sizeof(Sym *) * (size_t)n);
+        n = 0;
+        for (int i = 0; i < 2; i++) for (Sym *y = from[i]; y; y = y->next) {
+            // a change to one bonded variable can reach others, so all of those are kept
+            if (y->kind == Y_VALUE || y->constant || (y->kind == Y_MEM && !(i && calls) && !in_list(names, y->name))) continue;
+            if (round) save[n] = y;
+            n++;
+        }
+    }
+    V f = RT("dn_imagine", ci32(n), cb(s->other != NULL));
+    for (int i = 0; i < n; i++) if (save[i]->kind == Y_CELL) RT("dn_imagine_cell", f, save[i]->v); else RT("dn_imagine_var", f, save[i]->v, cstr(save[i]->t->desc));
+    RT("dn_imagine_go", f);
+    BB failed = NULL, end = block("back");
+    if (s->other) {
+        LT ft = LLVMFunctionType(i32, &ptr, 1, false);
+        V sj = LLVMGetNamedFunction(M, "_setjmp");
+        if (!sj) sj = LLVMAddFunction(M, "_setjmp", ft);
+        LLVMAttributeRef twice = LLVMCreateEnumAttribute(C, LLVMGetEnumAttributeKindForName("returns_twice", 13), 0);
+        LLVMAddAttributeAtIndex(sj, (LLVMAttributeIndex)LLVMAttributeFunctionIndex, twice);
+        V r = LLVMBuildCall2(B, LLVMGlobalGetValueType(sj), sj, &f, 1, "");
+        LLVMAddCallSiteAttribute(r, (LLVMAttributeIndex)LLVMAttributeFunctionIndex, twice);
+        // Keep rbp out of use for values: setjmp stores it scrambled, where the garbage collector can't see it.
+        LLVMAddTargetDependentFunctionAttr(cx.fn, "frame-pointer", "all");
+        BB body = block("imagine"); failed = block("failed");
+        LLVMBuildCondBr(B, LLVMBuildICmp(B, LLVMIntEQ, r, ci32(0), ""), body, failed);
+        at(body);
+    }
+    Imagined im = {f, cx.imagined};
+    cx.imagined = &im;
+    gen_block(s->body);
+    cx.imagined = im.outer;
+    RT("dn_imagine_end", f);
+    LLVMBuildBr(B, end);
+    if (failed) { at(failed); RT("dn_imagine_undo", f); gen_block(s->other); LLVMBuildBr(B, end); }
+    at(end);
 }
 
 // ---------- statements ----------
@@ -1396,16 +1581,30 @@ static void gen_var(Stmt *s) {
         Sym *y = declare(s->names[i], t, cell ? Y_CELL : Y_MEM, mem, false, s->npos[i]);
         y->remember = s->remember;
         if (cell) {
-            RT("dn_cell_init", mem, cstr(y->name), cb(s->remember), ci(s->limit));
+            RT("dn_cell_init", mem, cstr(y->name), cb(s->remember), ci(s->limit), cstr(t->desc));
             if (init) { V tmp = alloca_(tnum); LLVMBuildStore(B, init, tmp); RT("dn_cell_set", mem, tmp, LLVMConstNull(ptr), ci32(0)); }
         } else LLVMBuildStore(B, init ? init : is_ref(t) ? RT("dn_zero_ref", cstr(t->desc)) : zero(t), mem);
     }
 }
 static void gen_set(Stmt *s) {
     Sym *root = root_of(s->a);
-    if (s->n && root->kind != Y_CELL) error_at(s->pos, "'keeping' only makes sense for variables in a bond");
-    V keep = NULL;
-    if (s->n) {
+    V keep = NULL; long fields = 0;
+    Expr *t_ = s->a;
+    if (s->n && t_->kind != E_ID) {    // c.V = 20 keeping R: names of fields
+        if (t_->kind != E_FIELD) error_at(s->pos, "'keeping' only makes sense for a variable or a field in a bond");
+        Expr *dead = t_->a;
+        BB cur = LLVMGetInsertBlock(B), tmp = block("typeof");     // only its type is needed
+        at(tmp);
+        Type *st = value(dead, NULL).t;
+        LLVMBuildUnreachable(B);
+        at(cur);
+        if (!bonded_struct(st)) error_at(s->pos, "'keeping' only makes sense for a variable or a field in a bond");
+        for (int i = 0; i < s->n; i++) {
+            if (!strcmp(s->names[i], t_->s)) error_at(s->npos[i], "%s is the field being changed, so it can't also stay the same", s->names[i]);
+            fields |= 1l << field_index(st, s->names[i], s->npos[i]);
+        }
+    } else if (s->n) {
+        if (root->kind != Y_CELL) error_at(s->pos, "'keeping' only makes sense for a variable or a field in a bond");
         keep = alloca_(LLVMArrayType2(ptr, (unsigned)s->n));
         for (int i = 0; i < s->n; i++) {
             Sym *k = lookup(s->names[i]);
@@ -1421,7 +1620,7 @@ static void gen_set(Stmt *s) {
     Place p = open_place(s->a, true);
     V x = coerce(v, p.t, s->b->pos);
     LLVMBuildStore(B, s->op ? x : own(x, p.t, s->b), p.addr);
-    close_place(p, keep, s->n);
+    close_place(p, keep, keep ? s->n : 0, fields);
 }
 static void gen_for(Stmt *s) {
     if (s->n > 1) error_at(s->npos[1], "for uses one variable");
@@ -1443,13 +1642,14 @@ static void gen_for(Stmt *s) {
     LLVMBuildCondBr(B, LLVMBuildICmp(B, LLVMIntSLT, iv, hi, ""), body, end);
     at(body);
     Sym *scope = cx.scope; int old = cx.block; BB ob = cx.brk, oc = cx.cont;
-    cx.block = next_block++; cx.brk = end; cx.cont = next;
+    Imagined *oi = cx.outside;
+    cx.block = next_block++; cx.brk = end; cx.cont = next; cx.outside = cx.imagined;
     V x;
     if (range) x = int_num(iv);
     else { V o = LLVMBuildMul(B, iv, ci(stride(l.t->elem)), ""); x = load(l.t->elem->ll, LLVMBuildGEP2(B, i8, data, &o, 1, "")); }
     declare(s->names[0], range ? &NUM : l.t->elem, Y_VALUE, x, true, s->npos[0]);
     gen_block(s->body);
-    cx.scope = scope; cx.block = old; cx.brk = ob; cx.cont = oc;
+    cx.scope = scope; cx.block = old; cx.brk = ob; cx.cont = oc; cx.outside = oi;
     LLVMBuildBr(B, next); at(next);
     LLVMBuildStore(B, LLVMBuildAdd(B, load(i64, i), ci(1), ""), i);
     LLVMBuildBr(B, loop);
@@ -1469,7 +1669,14 @@ static void gen_stmt(Stmt *s) {
             declare(s->names[0], t, Y_MEM, mem, true, s->npos[0]);
             break;
         }
-        case S_BOND: gen_bond(s); break;
+        case S_BOND: for (; s; s = s->other) gen_bond(s); break;
+        case S_FLOW: gen_flow(s); break;
+        case S_WHY: gen_why(s); break;
+        case S_IMAGINE: gen_imagine(s); break;
+        case S_KEEP:
+            if (!cx.imagined) error_at(s->pos, "keep only works inside imagine");
+            RT("dn_keep", cx.imagined->future);
+            break;
         case S_SET: gen_set(s); break;
         case S_IF: {
             V c = as(s->a, &BOOL);
@@ -1484,41 +1691,47 @@ static void gen_stmt(Stmt *s) {
         }
         case S_WHILE: case S_REPEAT: {
             BB test = block("test"), body = block("loop"), end = block("end"), ob = cx.brk, oc = cx.cont;
+            Imagined *oi = cx.outside;
             LLVMBuildBr(B, s->kind == S_WHILE ? test : body);
             if (s->kind == S_WHILE) { at(test); set_line(s->pos); V c = as(s->a, &BOOL); LLVMBuildCondBr(B, c, body, end); }
             at(body);
-            cx.brk = end; cx.cont = test;
+            cx.brk = end; cx.cont = test; cx.outside = cx.imagined;
             Sym *scope = cx.scope; int old = cx.block;
             cx.block = next_block++;
             for (int i = 0; i < s->body->nlist; i++) gen_stmt(s->body->list[i]);
             LLVMBuildBr(B, test);
             if (s->kind == S_REPEAT) { at(test); V c = as(s->a, &BOOL); LLVMBuildCondBr(B, c, end, body); }
-            cx.scope = scope; cx.block = old; cx.brk = ob; cx.cont = oc;
+            cx.scope = scope; cx.block = old; cx.brk = ob; cx.cont = oc; cx.outside = oi;
             at(end);
             break;
         }
         case S_FOR: gen_for(s); break;
         case S_RETURN: {
             if (cx.top) error_at(s->pos, "return only works inside a function");
-            if (cx.ret->k == K_NONE) { if (s->a) error_at(s->a->pos, "this function doesn't return anything; add -> type after its parameters"); LLVMBuildRetVoid(B); }
+            if (cx.ret->k == K_NONE) { if (s->a) error_at(s->a->pos, "this function doesn't return anything; add -> type after its parameters"); leave_futures(NULL); LLVMBuildRetVoid(B); }
             else {
                 if (!s->a) error_at(s->pos, "this function must return %s", cx.ret->name);
-                LLVMBuildRet(B, own(as(s->a, cx.ret), cx.ret, s->a));
+                V r = own(as(s->a, cx.ret), cx.ret, s->a);
+                leave_futures(NULL);
+                LLVMBuildRet(B, r);
             }
             at(block("dead"));
             break;
         }
         case S_BREAK: case S_CONTINUE:
             if (!cx.brk) error_at(s->pos, "%s only works inside a loop", s->kind == S_BREAK ? "break" : "continue");
+            leave_futures(cx.outside);
             LLVMBuildBr(B, s->kind == S_BREAK ? cx.brk : cx.cont);
             at(block("dead"));
             break;
         case S_REWIND: {
             V n = s->a ? as_int(s->a) : ci(1);
+            V arr = alloca_(LLVMArrayType2(ptr, (unsigned)s->n));
             for (int i = 0; i < s->n; i++) {
                 Expr id = {.kind = E_ID, .s = s->names[i], .pos = s->npos[i]};
-                RT("dn_rewind", cell_of(&id, "rewind")->v, n);
+                LLVMBuildStore(B, cell_of(&id, "rewind")->v, offset(arr, 8L * i));
             }
+            RT("dn_rewind", arr, ci32(s->n), n);
             break;
         }
         case S_EXPR:
@@ -1565,7 +1778,7 @@ static void local_names(Stmt *s, NameList **l) {
 static bool changes_local(Expr *e, NameList *l) { while (e->kind == E_INDEX || e->kind == E_FIELD) e = e->a; return e->kind != E_ID || in_list(l, e->s); }
 static bool pure_stmt(Stmt *s, NameList *l) {
     if (!s) return true;
-    if (s->kind == S_BOND || s->kind == S_REWIND || s->remember) return impure(s->pos, "uses bonds or memory");
+    if (s->kind == S_BOND || s->kind == S_REWIND || s->kind == S_FLOW || s->kind == S_WHY || s->kind == S_IMAGINE || s->remember) return impure(s->pos, "uses bonds or memory");
     if (s->kind == S_SET && !changes_local(s->a, l)) return impure(s->pos, "changes a shared variable");
     if (!pure_expr(s->a) || !pure_expr(s->b) || !pure_stmt(s->body, l) || !pure_stmt(s->other, l)) return false;
     for (int i = 0; i < s->nlist; i++) if (!pure_stmt(s->list[i], l)) return false;
@@ -1724,6 +1937,8 @@ static void register_types(void) {   // tell the runtime how values look, before
         RT("dn_type_add", ci32(id), cstr(v->name), LLVMConstNull(ptr), LLVMConstNull(ptr));
         for (int k = 0; k < v->n; k++) RT("dn_type_add", ci32(id), cstr(v->name), cstr(v->fields[k]), cstr(resolve(v->types[k], false)->desc));
     }
+    id = 0;
+    for (TypeDef *d = prog->types; d; d = d->next, id++) register_bonds(d, id);
     LLVMPositionBuilderAtEnd(B, cur);
 }
 
@@ -1734,7 +1949,7 @@ static void setup_types(void) {
     tnum = LLVMStructTypeInContext(C, (LT[]){i64, i64}, 2, false);
     tvec2 = LLVMStructTypeInContext(C, (LT[]){f64, f64}, 2, false);
     tlist = LLVMStructTypeInContext(C, (LT[]){i64, i64, ptr}, 3, false);
-    tcell = LLVMArrayType2(i64, 16);
+    tcell = LLVMArrayType2(i64, 32);
     NONE.ll = tvoid; NUM.ll = tnum; REAL.ll = f64; BOOL.ll = i1; TEXT.ll = ptr; VEC2.ll = tvec2; MAT.ll = ptr; EMPTY.ll = ptr;
     COMPLEX.ll = tvec2; CINT.ll = i32; CFLOAT.ll = LLVMFloatTypeInContext(C);
 }
@@ -1767,6 +1982,7 @@ LinkInfo codegen(Program *p, const char *runtime_bc, const char *obj, const char
     cx.top = cx.lines = true; cx.block = 0;
     register_types();
     find_bonded(p->top, &cx.bonded);
+    for (Func *f = p->funcs; f; f = f->next) find_why(f->body, &cx.bonded);
     for (int i = 0; i < p->top->nlist; i++) gen_stmt(p->top->list[i]);
     Func *m = find_func("main");
     if (m && m->kind == F_FN) {

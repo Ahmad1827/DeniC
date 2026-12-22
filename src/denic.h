@@ -49,20 +49,22 @@ struct Expr {
     Arm *arms;             // E_MATCH: args[i] is the value of arms[i]
 };
 typedef struct TypeRef { Pos pos; char *name; struct TypeRef *elem, *key; } TypeRef;
-typedef enum { S_VAR, S_LET, S_BOND, S_SET, S_IF, S_WHILE, S_FOR, S_REPEAT, S_RETURN, S_BREAK, S_CONTINUE, S_REWIND, S_EXPR, S_BLOCK, S_MATCH } StmtKind;
+typedef enum { S_VAR, S_LET, S_BOND, S_SET, S_IF, S_WHILE, S_FOR, S_REPEAT, S_RETURN, S_BREAK, S_CONTINUE, S_REWIND, S_EXPR, S_BLOCK, S_MATCH,
+    S_FLOW, S_WHY, S_IMAGINE, S_KEEP } StmtKind;
 typedef struct Stmt Stmt;
+typedef enum { BOND_EQUAL, BOND_LIMIT, BOND_WISH, BOND_RATE } BondKind;   // runtime/bond.c uses the same numbers
 struct Stmt {
     StmtKind kind;
     Pos pos;
     char **names; Pos *npos; int n;   // var names, or `keeping` names
     TypeRef *type;
     bool remember; long limit;
-    int op;                           // compound assignment operator, or 0
+    int op;                           // compound assignment operator, or 0; S_BOND: BondKind
     Expr *a, *b;
     Stmt *body, *other;
     Stmt **list; int nlist;           // S_BLOCK; S_MATCH: list[i] is the body of arms[i]
     Arm *arms;
-    char *text;                       // S_BOND: source text
+    char *text;                       // S_BOND: source text; `other` is the next part of 0 <= x <= 9
 };
 typedef enum { F_FN, F_MATH, F_DIVIDE, F_EXTERN } FuncKind;
 typedef struct Func Func;
@@ -83,7 +85,7 @@ struct Func {
     Func *next;
 };
 typedef struct { Pos pos; char *name; char **fields; TypeRef **types; int n; } VariantDef;
-typedef struct TypeDef { Pos pos; char *name; bool is_enum; VariantDef *v; int n; void *cg; struct TypeDef *next; } TypeDef;
+typedef struct TypeDef { Pos pos; char *name; bool is_enum; VariantDef *v; int n; Stmt *bonds; void *cg; struct TypeDef *next; } TypeDef;
 typedef struct { Func *funcs; TypeDef *types; Stmt *top; } Program;
 Program parse(int file);
 Expr *parse_embedded(const char *text, Pos pos);

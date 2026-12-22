@@ -12,9 +12,23 @@
 #include <unistd.h>
 
 int dn_line;   // the line being executed, updated by risky operations
+// Wishes, solvers and `imagine ... else` may try things that fail; dn_fail then jumps back to them.
+typedef struct Trap { jmp_buf j; struct Trap *outer; } Trap;
+static _Thread_local Trap *trap;
+static _Thread_local char *trap_message;   // kept only while two halves of a divide are joined
+#define TRAPPED(t) ((t).outer = trap, trap = &(t), setjmp((t).j))
 _Noreturn void dn_fail(const char *fmt, ...) {
-    fflush(stdout);
     va_list ap;
+    if (trap) {
+        Trap *t = trap;
+        trap = t->outer;
+        static _Thread_local char msg[1000];
+        va_start(ap, fmt);
+        vsnprintf(msg, sizeof msg, fmt, ap);
+        trap_message = msg;
+        longjmp(t->j, 1);
+    }
+    fflush(stdout);
     va_start(ap, fmt);
     if (dn_line) fprintf(stderr, "DeniC stopped at line %d: ", dn_line);
     else fprintf(stderr, "DeniC stopped: ");
@@ -54,6 +68,18 @@ __attribute__((no_sanitize("address"))) static void scan(const char *lo, const c
         }
     }
 }
+// Scratch memory for bonds: taken and given back in order, so changing a variable makes no garbage.
+enum { POOL = 1 << 20 };
+static char *pool;
+static size_t pool_used;
+static void *scratch(size_t size) {
+    size = (size + 15) & ~(size_t)15;
+    if (parallel || pool_used + size > POOL) return dn_alloc(size, true);
+    if (!pool && !(pool = malloc(POOL))) dn_fail("out of memory");
+    void *p = pool + pool_used;
+    pool_used += size;
+    return memset(p, 0, size);
+}
 __attribute__((noinline)) static void collect(void) {
     jmp_buf regs;
     setjmp(regs);
@@ -65,6 +91,7 @@ __attribute__((noinline)) static void collect(void) {
     qsort(table, ntable, sizeof *table, by_addr);
     scan((char *)&regs, stack_base);
     scan(__data_start, _end);
+    if (pool) scan(pool, pool + pool_used);
     while (ntodo) { Obj *o = todo[--ntodo]; scan((char *)(o + 1), (char *)(o + 1) + o->size); }
     Obj *keep = NULL;
     size_t bytes = 0, count = 0;
@@ -119,15 +146,25 @@ int dn_par_depth(void) {
     }
     return d;
 }
-typedef struct { void (*f)(void *); void *arg; } Job;
-static void *run_job(void *p) { Job *j = p; j->f(j->arg); return NULL; }
+typedef struct { void (*f)(void *); void *arg; bool guarded; char *failed; } Job;
+static void *run_job(void *p) {
+    Job *j = p;
+    Trap t;
+    if (j->guarded && TRAPPED(t)) { j->failed = strdup(trap_message); return NULL; }
+    j->f(j->arg);
+    if (j->guarded) trap = t.outer;
+    return NULL;
+}
 void dn_parallel(void (*f)(void *), void *a, void *b) {
     pthread_t t;
-    Job j = {f, a};
+    Job j = {f, a, trap != NULL, NULL}, k = {f, b, trap != NULL, NULL};   // a failure must wait for the other half
     parallel++;
-    if (pthread_create(&t, NULL, run_job, &j)) { f(a); f(b); }
-    else { f(b); pthread_join(t, NULL); }
+    bool alone = pthread_create(&t, NULL, run_job, &j);
+    if (alone) run_job(&j);
+    run_job(&k);
+    if (!alone) pthread_join(t, NULL);
     parallel--;
+    if (j.failed || k.failed) dn_fail("%s", j.failed ? j.failed : k.failed);
 }
 
 // ---------- lists ----------

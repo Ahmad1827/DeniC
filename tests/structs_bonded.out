@@ -1,0 +1,12 @@
+12.5663706144
+5.64189583548 Circle(r: 5.64189583548, area: 100)
+Ohm(V: 10, I: 2, R: 5)
+Ohm(V: 20, I: 4, R: 5)
+Ohm(V: ?, I: ?, R: ?)
+4
+4 3
+Two(bar: Bar(value: 10), twice: 0)
+true false
+[P(pos: (1, 2), x: 1), P(pos: (13, 4), x: 13)]
+0
+200010000

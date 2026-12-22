@@ -106,18 +106,97 @@ for name in ages { ... }    // in the order they were added
 
 ## Bonds
 
-`bond left == right` keeps an equation true. It belongs in the same block as its variables.
+`bond left == right` keeps an equation true. It belongs in the same block as its variables, and it only notices the variables written in it, not those used inside functions it calls.
 
 When a variable changes, DeniC decides what to update like this:
 
 1. If exactly one variable has no value yet, it is computed.
 2. If only one variable is free to change, it changes.
 3. Otherwise, a variable standing alone on the left side changes: with `bond V == I * R`, changing `I` updates `V`.
-4. Otherwise, the program stops and asks you to say what stays the same: `V = 20 keeping R`.
+4. Otherwise, bonds are taken together, and variables you set yourself stay as they are.
+5. If there is still more than one answer, the program stops and asks you to say what stays the same: `V = 20 keeping R`.
 
 Changes travel through chains of bonds. Contradictions and equations with no solution stop the program with a message.
 
 Equations are solved by algebra where possible. If not, `real` variables use Newton's method and `num` variables work when the equation is linear. Equations can have several solutions: for `a^2 == b`, DeniC keeps the sign `a` already had (positive at first); Newton's method finds one near the current value.
+
+### Together
+
+Several bonds can decide variables that none of them decides alone:
+
+```
+var x, y: num
+bond x + y == 10
+bond x - y == 2
+print(x, y)                 // 6 4
+```
+
+Linear systems of `num` are solved exactly. Others use Newton's method; `num` answers are then checked exactly, so declare the variables as `real` if the solution isn't a fraction. Variables the bonds don't decide have no value yet.
+
+### Inside structs
+
+```
+struct Circle {
+    r, area: real
+    bond area == pi * r^2
+}
+var c = Circle(r: 2)        // area is worked out
+c.area = 100                // r follows
+```
+
+These bonds, limits and wishes can only use the struct's own fields. Fields you leave out have no value until they can be worked out, and print as `?`. `c.V = 20 keeping R` works for fields too. A struct with bonds can have at most 30 fields.
+
+### Limits
+
+`bond 0 <= x <= 800` always holds. A change that would break it goes only as far as the limit allows, and this works through other bonds too: with `bond V == I * R` and `bond V <= 10`, setting `I = 100` stops at the `I` where `V` is 10. Limits use `<=` and `>=`, between numbers.
+
+### Wishes
+
+`wish x == target` moves `x` to the target when it can, and as close as limits allow. A wish only changes its own variable and what follows from it. Everything else comes first: bonds, limits, and setting `x` yourself, which lasts until something the wish is connected to changes. Earlier wishes matter more. For a variable without a value, a wish is a default.
+
+## Time
+
+`bond x' == speed` says how fast `x` changes. `flow` moves time forward:
+
+```
+var pos: real = 100
+var vel: real = 0
+bond pos' == vel
+bond vel' == -9.8
+flow 0.5                    // half a second later
+```
+
+`flow` moves every such variable it can see, all at once, and other bonds stay true along the way. It uses a Runge-Kutta method that picks its own step size. `flow -1` goes back by calculation; with `remember`, `rewind` goes back exactly. Variables that move are `real`, `vec2` or `complex`, and need a starting value. For acceleration, use two bonds as above.
+
+## Why
+
+`why x` prints where the value of `x` comes from:
+
+```
+f = 212, from f == c * 9/5 + 32 (line 2)
+  c = 100, set on line 4
+```
+
+It also tells when a limit stopped a change, and for remembered variables what the value was before.
+
+## Imagine
+
+```
+imagine {
+    x = 50
+    print(area)             // as if x were 50
+}                           // and everything is as it was
+```
+
+All variables come back, including lists, memory and time. Printing, drawing, files and `random` can't be undone. `keep` inside the block makes its changes stay. `return`, `break` and `continue` work, and leave the imagined future behind.
+
+With `else`, anything that would stop the program ends the imagined future instead:
+
+```
+imagine { area = -4; keep } else { print("impossible") }
+```
+
+`flow`, `why`, `wish`, `imagine` and `keep` are only special at the start of a statement, so they still work as names.
 
 ## Memory
 
@@ -132,7 +211,7 @@ rewind x                    // undo one change, and what it did to bonded variab
 rewind x, p by 5
 ```
 
-Rewinding further than the beginning stops at the beginning.
+Rewinding further than the beginning stops at the beginning. Everything bonded to the variable returns to that moment as well, even if it isn't remembered itself.
 
 ## Divide
 
@@ -143,7 +222,7 @@ divide biggest(a: [num]) -> num {
 }
 ```
 
-`none` handles an empty list and is optional. A case can also be a block: `two l, r => { ... return x }`. Lists of 512 or more items are split across CPU cores, so the cases can't print, read input, use `random`, or change shared variables.
+`none` handles an empty list and is optional. A case can also be a block: `two l, r => { ... return x }`. Lists of 512 or more items are split across CPU cores, so the cases can't print, read input, use `random`, change shared variables, or use `imagine`, `flow`, or bonds other than those inside structs.
 
 ## Built-in functions
 

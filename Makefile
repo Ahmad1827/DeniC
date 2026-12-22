@@ -10,9 +10,10 @@ build/denic: $(SRC) src/denic.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(SRC) -o $@ $(LDLIBS)
 
+# Frame pointers: rt.c uses setjmp, which hides rbp from the garbage collector.
 build/runtime.bc: $(wildcard runtime/*.c) runtime/rt.h
 	@mkdir -p build
-	$(CC) -std=gnu17 -O2 -fPIC -Wall -Wextra -emit-llvm -c runtime/all.c -o $@
+	$(CC) -std=gnu17 -O2 -fPIC -fno-omit-frame-pointer -Wall -Wextra -emit-llvm -c runtime/all.c -o $@
 
 # Only needed for games. Without raylib everything else still works.
 build/game.o: runtime/game.c

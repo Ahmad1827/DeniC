@@ -1,0 +1,5 @@
+divide f(a: [num]) -> num {
+ one x => { print(x)
+ return x }
+ two l, r => l + r
+}

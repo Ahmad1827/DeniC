@@ -1,0 +1,48 @@
+divide total(a: [num]) -> num { 
+    none => 0
+    one x => x
+    two l, r => l + r
+}
+divide msort(a: [num]) -> [num] {
+    none => []
+    one x => [x]
+    two l, r => merge(l, r)
+}
+divide count(a: [num], what: num) -> num {
+    none => 0
+    one x => if x == what then 1 else 0
+    two l, r => { 
+        let both = l + r
+        return both
+    }
+}
+print(total([4, 8, 15, 16]), total([]), total(1..100000))
+print(msort([5, 2, 9, 1, 1/2]))
+let big = msort(map(shuffle, 1..5000))
+shuffle(x) = (x * 7919) % 5003
+print(big[0], big[4999], big == sort(big), count(big, 17))
+
+var a = [3, 1, 2]
+var b = a
+b[0] = 99
+b.push(7)
+print(a, b, b.len, b.pop(), b)
+var grid: [[num]] = [[1, 2], [3, 4]]
+grid[1][0] = 5
+let row = grid[1]
+grid[1][1] = 6
+print(grid, row, sort(["pear", "apple"]), sum(1..10), join([1], [2, 3]))
+print([1, 2, 3] + [1/2, 0, 1], 2 * [1, 2], dot([1, 2], [3, 4]), norm(vec(3, 4)), unit(vec2(0, 5)))
+let A = mat([2, 1], [1, 3])
+print(A * vec(1, 2), det(A), solve(A, [3, 5]))
+print(inverse(mat([2, 0], [0, 4])))
+print(transpose(mat([1, 2, 3], [4, 5, 6])), A[0, 1], A.rows)
+let name = "Denisa"
+print("Hello, {name}! {1 + 1} \{x\} {"in" + "ner"} {name.len}")
+var i = 0
+while true { i += 1; if i % 2 == 0 { continue }; if i > 7 { break }; print(i) }
+fn fib(n: num) -> num { if n < 2 { return n }; return fib(n - 1) + fib(n - 2) }
+print(fib(20), fill(3, 0), 0..<3)
+extern "m" fn cbrt(x: real) -> real
+print(cbrt(27))
+fn main() { print("main runs last") }

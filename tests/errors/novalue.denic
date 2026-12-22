@@ -1,0 +1,3 @@
+var a, b: num
+bond a == b
+print(a)

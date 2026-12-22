@@ -1,0 +1,42 @@
+remember var x = real(1)
+repeat { x = (x + 2/x) / 2 } until abs(x - x.before) < 1e-9
+print(x, x.changes)
+
+remember var c = 0.0
+var f: num
+bond f == c * 9 / 5 + 32
+c = 100
+c = 20
+print(f)
+rewind c
+print(c, f)
+f = 32
+print(c, c.history)
+rewind c by 2
+print(c, f)
+rewind c by 99
+print(c, f, c.changes)
+rewind c
+
+remember 3 var n = 0
+for i in 1..10 { n = i }
+print(n.history, n.before(2))
+rewind n by 100
+print(n)
+
+remember var l = [1, 2]
+l.push(3)
+l[0] = 9
+print(l, l.before)
+rewind l by 2
+print(l)
+
+remember var p, q: num
+var sum2: num
+bond sum2 == p + q
+p = 1
+q = 2
+p = 5
+print(sum2)
+rewind p
+print(p, q, sum2)

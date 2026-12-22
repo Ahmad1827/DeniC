@@ -1,0 +1,3 @@
+var a: num = 1
+if true { var b: num
+ bond a == b }

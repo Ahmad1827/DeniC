@@ -1,0 +1,72 @@
+var c = 0.0
+var f: num
+bond f == c * 9 / 5 + 32
+print(f)
+c = 100
+print(f)
+f = 32
+print(c)
+f += 18
+print(c)
+
+var V, I, R: real
+bond V == I * R
+I = 2
+R = 5
+print(V)
+V = 20 keeping R
+print(I)
+I = 3
+print(V)
+
+// chains: one change travels through several bonds
+var a: num
+var b: num
+var d: num
+bond b == a + 1
+bond d == 2b
+a = 1
+print(a, b, d)
+d = 10
+print(a, b, d)
+
+// right triangle, signs, numeric solving
+var x, y, h: real
+bond h^2 == x^2 + y^2
+x = 3
+y = 4
+print(h)
+h = 13 keeping x
+print(y)
+var u, w: real
+bond w == u^3 + u
+w = 10
+print(u)
+var m, n: num
+bond n == m + m / 2
+n = 9
+print(m)
+
+// vectors, text, functions, constants
+scale(t) = 3t
+fn demo(k: num) {
+    var player = vec2(100, 300)
+    var camera: vec2
+    bond camera == player - vec2(400, 300)
+    player.x += 50
+    print(camera)
+    camera = vec2(0, 0)
+    print(player)
+    var p, q: num
+    bond q == scale(p) + k
+    q = 10
+    print(p)
+}
+demo(4)
+demo(1)
+for i in 1..2 {
+    var s, t: num
+    bond t == s * i
+    s = 5
+    print(t)
+}

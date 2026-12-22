@@ -1,0 +1,5 @@
+var V, I, R: real
+bond V == I * R
+I = 2
+R = 5
+V = 20

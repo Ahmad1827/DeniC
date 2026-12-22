@@ -17,13 +17,14 @@ typedef LLVMTypeRef LT;
 typedef LLVMBasicBlockRef BB;
 
 // ---------- types ----------
-typedef enum { K_NONE, K_NUM, K_REAL, K_BOOL, K_TEXT, K_VEC2, K_MAT, K_LIST, K_EMPTY, K_CINT, K_CFLOAT } Kind;
-typedef struct Type { Kind k; struct Type *elem, *next; char *name, *desc; LT ll; } Type;
+typedef enum { K_NONE, K_NUM, K_REAL, K_BOOL, K_TEXT, K_VEC2, K_MAT, K_LIST, K_EMPTY, K_CINT, K_CFLOAT, K_COMPLEX, K_STRUCT, K_MAP } Kind;
+typedef struct Type { Kind k; struct Type *elem, *key, *next; char *name, *desc; LT ll; TypeDef *def; } Type;
 static Type NONE = {.k = K_NONE, .name = "nothing"}, NUM = {.k = K_NUM, .name = "num", .desc = "n"}, REAL = {.k = K_REAL, .name = "real", .desc = "r"},
     BOOL = {.k = K_BOOL, .name = "bool", .desc = "b"}, TEXT = {.k = K_TEXT, .name = "text", .desc = "t"}, VEC2 = {.k = K_VEC2, .name = "vec2", .desc = "v"},
     MAT = {.k = K_MAT, .name = "mat", .desc = "m"}, EMPTY = {.k = K_EMPTY, .name = "an empty list", .desc = "[n"},
-    CINT = {.k = K_CINT, .name = "int"}, CFLOAT = {.k = K_CFLOAT, .name = "float"};
-static Type *lists;
+    COMPLEX = {.k = K_COMPLEX, .name = "complex", .desc = "c"}, CINT = {.k = K_CINT, .name = "int"}, CFLOAT = {.k = K_CFLOAT, .name = "float"};
+static Type *lists, *maps;
+static Program *prog;
 typedef struct { Type *t; V v; } Val;
 
 static LLVMContextRef C;
@@ -38,19 +39,32 @@ static Type *list_of(Type *e) {
     *l = (Type){.k = K_LIST, .elem = e, .next = lists, .ll = ptr, .name = fmt_str("[%s]", e->name), .desc = fmt_str("[%s", e->desc)};
     return lists = l;
 }
+static Type *map_of(Type *k, Type *v) {
+    for (Type *m = maps; m; m = m->next) if (m->key == k && m->elem == v) return m;
+    Type *m = xalloc(sizeof *m);
+    *m = (Type){.k = K_MAP, .key = k, .elem = v, .next = maps, .ll = ptr, .name = fmt_str("{%s: %s}", k->name, v->name), .desc = fmt_str("{%s%s", k->desc, v->desc)};
+    return maps = m;
+}
+static bool is_ref(Type *t) { return t->k == K_LIST || t->k == K_MAP || t->k == K_STRUCT; }
 static Type *resolve(TypeRef *r, bool ext) {
     if (!r) return &NONE;
+    if (r->key) {
+        Type *k = resolve(r->key, false);
+        if (k->k != K_NUM && k->k != K_TEXT) error_at(r->key->pos, "map keys must be num or text, not %s", k->name);
+        return map_of(k, resolve(r->elem, false));
+    }
     if (r->elem) return list_of(resolve(r->elem, false));
-    Type *all[] = {&NUM, &REAL, &BOOL, &TEXT, &VEC2, &MAT};
-    for (int i = 0; i < 6; i++) if (!strcmp(all[i]->name, r->name)) return all[i];
+    Type *all[] = {&NUM, &REAL, &BOOL, &TEXT, &VEC2, &MAT, &COMPLEX};
+    for (TypeDef *d = prog->types; d; d = d->next) if (!strcmp(d->name, r->name)) return d->cg;
+    for (int i = 0; i < 7; i++) if (!strcmp(all[i]->name, r->name)) return all[i];
     if (ext && !strcmp(r->name, "int")) return &CINT;
     if (ext && !strcmp(r->name, "float")) return &CFLOAT;
     if (!strcmp(r->name, "vec")) return list_of(&REAL);
     if (!strcmp(r->name, "int") || !strcmp(r->name, "float"))
         error_at(r->pos, "DeniC has 'num' (exact) and 'real' (fast, approximate) instead of '%s'", r->name);
-    error_at(r->pos, "I don't know the type '%s'; the types are num, real, bool, text, vec2, vec, mat and lists like [num]", r->name);
+    error_at(r->pos, "I don't know the type '%s'; the types are num, real, complex, bool, text, vec2, vec, mat, lists like [num], maps like {text: num}, and your own structs and enums", r->name);
 }
-static int stride(Type *t) { return t->k == K_NUM || t->k == K_VEC2 ? 16 : 8; }
+static int stride(Type *t) { return t->k == K_NUM || t->k == K_VEC2 || t->k == K_COMPLEX ? 16 : 8; }
 
 // ---------- symbols and function context ----------
 typedef enum { Y_VALUE, Y_MEM, Y_CELL } SymKind;
@@ -149,6 +163,7 @@ static Sym *declare(char *name, Type *t, SymKind k, V v, bool constant, Pos p) {
 }
 static V zero(Type *t) {
     switch (t->k) {
+        case K_MAP: case K_STRUCT: return LLVMConstNull(ptr);   // set up by storage() or dn_zero_ref
         case K_NUM: return num_const(0, 1);
         case K_TEXT: return cstr("");
         case K_LIST: case K_MAT: {   // a fresh empty list / 0x0 matrix
@@ -166,17 +181,27 @@ static V storage(Type *t, bool cell, const char *name) {
     LLVMSetLinkage(g, LLVMInternalLinkage);
     LLVMSetInitializer(g, cell ? LLVMConstNull(lt) : zero(t));
     LLVMSetAlignment(g, 16);
+    if (!cell && (t->k == K_MAP || t->k == K_STRUCT)) {   // functions may read it before its line runs
+        BB cur = LLVMGetInsertBlock(B);
+        LLVMPositionBuilderAtEnd(B, LLVMGetEntryBasicBlock(cx.fn));
+        LLVMBuildStore(B, RT("dn_zero_ref", cstr(t->desc)), g);
+        LLVMPositionBuilderAtEnd(B, cur);
+    }
     return g;
 }
 
 // ---------- conversions ----------
 static bool is_scalar(Type *t) { return t->k == K_NUM || t->k == K_REAL; }
 static bool can_coerce(Type *a, Type *b) {
+    if (b->k == K_COMPLEX && is_scalar(a)) return true;
+    if (a->k == K_LIST && b->k == K_LIST && b->elem->k == K_COMPLEX && is_scalar(a->elem)) return true;
     return a == b || (a->k == K_NUM && b->k == K_REAL) || (a->k == K_EMPTY && b->k == K_LIST) ||
         (a->k == K_LIST && b->k == K_LIST && a->elem->k == K_NUM && b->elem->k == K_REAL);
 }
 static V coerce(Val a, Type *t, Pos p) {
     if (a.t == t) return a.v;
+    if (t->k == K_COMPLEX && is_scalar(a.t)) return pair(tvec2, coerce(a, &REAL, p), cr(0));
+    if (t->k == K_LIST && t->elem->k == K_COMPLEX && a.t->k == K_LIST && is_scalar(a.t->elem)) return RT("dn_list_complex", coerce(a, list_of(&REAL), p));
     if (a.t->k == K_NUM && t->k == K_REAL) {
         if (LLVMIsConstant(a.v)) {
             V n = LLVMGetAggregateElement(a.v, 0), d = LLVMGetAggregateElement(a.v, 1);
@@ -198,21 +223,21 @@ static Val value(Expr *e, Type *want) {
 static V as(Expr *e, Type *t) { return coerce(value(e, t), t, e->pos); }
 static bool is_fresh(Expr *e) {
     switch (e->kind) {
-        case E_ID: case E_INDEX: case E_FIELD: case E_IF: return false;
+        case E_ID: case E_INDEX: case E_FIELD: case E_IF: case E_MATCH: return false;
         case E_CALL: return e->a->kind == E_ID;
         default: return true;
     }
 }
-// Lists have value semantics: storing one that already has an owner copies it.
-static V own(V v, Type *t, Expr *e) { return t->k == K_LIST && !is_fresh(e) ? RT("dn_list_copy", v, cstr(t->desc + 1)) : v; }
+// Lists, maps and structs have value semantics: storing one that already has an owner copies it.
+static V copy_val(V v, Type *t) { return is_ref(t) ? RT("dn_copy", v, cstr(t->desc)) : v; }
+static V own(V v, Type *t, Expr *e) { return is_fresh(e) ? v : copy_val(v, t); }
 static V as_int(Expr *e) { V n = as(e, &NUM); return LLVMIsConstant(n) && LLVMConstIntGetSExtValue(LLVMGetAggregateElement(n, 1)) == 1 ? LLVMGetAggregateElement(n, 0) : RT("dn_num_int", n); }
+static V slot_of(V v) { V s = alloca_(tnum); LLVMBuildStore(B, v, s); return s; }
 static V to_text(Val v) {
     if (v.t->k == K_TEXT) return v.v;
     if (v.t->k == K_NUM) return RT("dn_num_text", v.v);
     if (v.t->k == K_REAL) return RT("dn_real_text", v.v);
-    V s = alloca_(tnum);
-    LLVMBuildStore(B, v.v, s);
-    return RT("dn_text_of", s, cstr(v.t->desc));
+    return RT("dn_text_of", slot_of(v.v), cstr(v.t->desc));
 }
 static void fail_if(V cond, const char *fn, V arg) {
     BB bad = block("bad"), ok = block("ok");
@@ -250,6 +275,8 @@ static Val arith(int op, Val a, Val b, Pos p) {
     Kind x = a.t->k, y = b.t->k;
     if (x == K_TEXT || y == K_TEXT) {
         if (op == OP_ADD) return (Val){&TEXT, RT("dn_concat", to_text(a), to_text(b))};
+    } else if ((x == K_COMPLEX || y == K_COMPLEX) && can_coerce(a.t, &COMPLEX) && can_coerce(b.t, &COMPLEX) && op != OP_MOD) {
+        return (Val){&COMPLEX, RT("dn_c_op", coerce(a, &COMPLEX, p), coerce(b, &COMPLEX, p), ci32(op))};
     } else if (x == K_NUM && y == K_NUM) {
         const char *f = op == OP_ADD ? "dn_num_add" : op == OP_SUB ? "dn_num_sub" : op == OP_MUL ? "dn_num_mul" : op == OP_DIV ? "dn_num_div" : op == OP_MOD ? "dn_num_mod" : "dn_num_pow";
         return (Val){&NUM, RT(f, a.v, b.v)};
@@ -293,7 +320,11 @@ static V compare(int op, Val a, Val b, Pos p) {
     if (eq) {
         V r = NULL;
         if (a.t->k == K_BOOL && b.t->k == K_BOOL) return LLVMBuildICmp(B, ip[i], a.v, b.v, "");
-        if (a.t->k == K_VEC2 && b.t->k == K_VEC2)
+        if (a.t->k == b.t->k && a.t == b.t && (a.t->k == K_STRUCT || a.t->k == K_MAP)) r = RT("dn_eq", a.v, b.v, cstr(a.t->desc));
+        else if ((a.t->k == K_COMPLEX && can_coerce(b.t, &COMPLEX)) || (b.t->k == K_COMPLEX && can_coerce(a.t, &COMPLEX))) {
+            V x = coerce(a, &COMPLEX, p), y = coerce(b, &COMPLEX, p);
+            r = LLVMBuildAnd(B, LLVMBuildFCmp(B, LLVMRealOEQ, part(x, 0), part(y, 0), ""), LLVMBuildFCmp(B, LLVMRealOEQ, part(x, 1), part(y, 1), ""), "");
+        } else if (a.t->k == K_VEC2 && b.t->k == K_VEC2)
             r = LLVMBuildAnd(B, LLVMBuildFCmp(B, LLVMRealOEQ, part(a.v, 0), part(b.v, 0), ""), LLVMBuildFCmp(B, LLVMRealOEQ, part(a.v, 1), part(b.v, 1), ""), "");
         else if ((a.t->k == K_LIST || a.t->k == K_EMPTY) && (b.t->k == K_LIST || b.t->k == K_EMPTY)) {
             Type *t = can_coerce(a.t, b.t) ? b.t : a.t;
@@ -306,7 +337,7 @@ static V compare(int op, Val a, Val b, Pos p) {
 // Equality with rounding tolerance, used to verify bonds.
 static V close_to(Val a, Val b, Pos p) {
     if (is_scalar(a.t) && is_scalar(b.t) && (a.t->k == K_REAL || b.t->k == K_REAL)) return RT("dn_close", coerce(a, &REAL, p), coerce(b, &REAL, p));
-    if (a.t->k == K_VEC2 && b.t->k == K_VEC2) return LLVMBuildAnd(B, RT("dn_close", part(a.v, 0), part(b.v, 0)), RT("dn_close", part(a.v, 1), part(b.v, 1)), "");
+    if ((a.t->k == K_VEC2 && b.t->k == K_VEC2) || (a.t->k == K_COMPLEX && b.t->k == K_COMPLEX)) return LLVMBuildAnd(B, RT("dn_close", part(a.v, 0), part(b.v, 0)), RT("dn_close", part(a.v, 1), part(b.v, 1)), "");
     return compare(OP_EQ, a, b, p);
 }
 
@@ -373,12 +404,136 @@ static Val gen_before(Expr *var, V n) {
     Sym *s = cell_of(var, "before");
     return (Val){s->t, load(s->t->ll, RT("dn_before", s->v, n))};
 }
+static int field_index(Type *t, const char *f, Pos p) {
+    if (t->def->is_enum) error_at(p, "%s is an enum: use match to look inside it", t->name);
+    VariantDef *v = &t->def->v[0];
+    for (int i = 0; i < v->n; i++) if (!strcmp(v->fields[i], f)) return i;
+    error_at(p, "%s has no field called '%s'", t->name, f);
+}
+static VariantDef *find_variant(const char *n, Type **t, int *index) {
+    for (TypeDef *d = prog->types; d; d = d->next)
+        for (int i = 0; i < d->n; i++) if (!strcmp(d->v[i].name, n)) { *t = d->cg; *index = i; return &d->v[i]; }
+    return NULL;
+}
+static Val construct(VariantDef *d, Type *t, int index, Expr *e) {   // e is the call, or NULL if there are no fields
+    int n = e ? e->n : 0;
+    bool named = false;
+    V *v = xalloc(sizeof(V) * (size_t)(d->n + 1));
+    for (int i = 0; i < n; i++) {
+        int k = i;
+        if (e->names && e->names[i]) {
+            named = true;
+            for (k = 0; k < d->n && strcmp(d->fields[k], e->names[i]); k++) ;
+            if (k == d->n) error_at(e->args[i]->pos, "%s has no field called '%s'", d->name, e->names[i]);
+        } else if (named) error_at(e->args[i]->pos, "values without a name must come first");
+        if (k >= d->n) error_at(e->pos, "%s has %d field%s, but got %d values", d->name, d->n, d->n == 1 ? "" : "s", n);
+        if (v[k]) error_at(e->args[i]->pos, "%s is given twice", d->fields[k]);
+        Type *ft = resolve(d->types[k], false);
+        v[k] = own(as(e->args[i], ft), ft, e->args[i]);
+    }
+    if (!named && n != d->n) error_at(e ? e->pos : d->pos, "%s has %d field%s, but got %d value%s", d->name, d->n, d->n == 1 ? "" : "s", n, n == 1 ? "" : "s");
+    V p = RT("dn_struct", ci32(d->n));
+    LLVMBuildStore(B, num_const(index, 1), p);
+    for (int i = 0; i < d->n; i++) {
+        V at_ = offset(p, 16L * (i + 1));
+        if (v[i]) LLVMBuildStore(B, v[i], at_); else RT("dn_zero", at_, cstr(resolve(d->types[i], false)->desc));
+    }
+    return (Val){t, p};
+}
+static Val gen_map_literal(Expr *e, Type *want) {
+    Type *kt = want && want->k == K_MAP ? want->key : NULL, *vt = want && want->k == K_MAP ? want->elem : NULL;
+    if (!e->n && !kt) error_at(e->pos, "I can't tell what goes in this empty map; write for example: var m: {text: num} = {}");
+    Val *v = xalloc(sizeof(Val) * (size_t)(e->n + 1));
+    for (int i = 0; i < e->n; i++) {
+        Type **t = i % 2 ? &vt : &kt;
+        v[i] = value(e->args[i], *t);
+        if (!*t || (!can_coerce(v[i].t, *t) && can_coerce(*t, v[i].t))) *t = v[i].t;
+    }
+    if (kt->k != K_NUM && kt->k != K_TEXT) error_at(e->args[0]->pos, "map keys must be num or text, not %s", kt->name);
+    if (vt->k == K_EMPTY) error_at(e->pos, "I can't tell what goes in these empty lists; give the variable a type");
+    Type *t = map_of(kt, vt);
+    V m = RT("dn_map", cstr(t->desc));
+    for (int i = 0; i < e->n; i += 2) {
+        V k = slot_of(coerce(v[i], kt, e->args[i]->pos)), x = own(coerce(v[i + 1], vt, e->args[i + 1]->pos), vt, e->args[i + 1]);
+        LLVMBuildStore(B, x, RT("dn_map_put", m, k, cstr(t->desc)));
+    }
+    return (Val){t, m};
+}
+static void gen_block(Stmt *b);
+// match, as an expression (values) or as a statement (bodies)
+static Val gen_match(Expr *subject, Arm *arms, int n, Expr **values, Stmt **bodies, Type *want, Pos pos) {
+    Val s = value(subject, NULL);
+    bool en = s.t->k == K_STRUCT, done = false;
+    if (en && !s.t->def->is_enum) error_at(subject->pos, "%s is a struct; match works on enums, numbers and text", s.t->name);
+    bool *seen = en ? xalloc((size_t)s.t->def->n) : NULL;
+    if (!n) error_at(pos, "this match has no cases");
+    BB end = block("matchend"), *from = xalloc(sizeof(BB) * (size_t)n);
+    Val *v = xalloc(sizeof(Val) * (size_t)n);
+    Type *t = NULL;
+    for (int i = 0; i < n; i++) {
+        Arm *a = &arms[i];
+        if (done) error_at(a->pos, "'else' must be the last case");
+        BB next = NULL;
+        Sym *scope = cx.scope; int old = cx.block;
+        VariantDef *d = NULL;
+        if (!a->named) done = true;
+        else {
+            V test;
+            BB body = block("case"); next = block("next");
+            if (a->variant) {
+                if (!en) error_at(a->pos, "'%s' isn't a value; this match is on %s", a->variant, s.t->name);
+                int k = 0;
+                while (k < s.t->def->n && strcmp(s.t->def->v[k].name, a->variant)) k++;
+                if (k == s.t->def->n) error_at(a->pos, "%s has no variant called '%s'", s.t->name, a->variant);
+                if (seen[k]) error_at(a->pos, "%s is handled twice", a->variant);
+                seen[k] = true;
+                d = &s.t->def->v[k];
+                if (a->nbinds && a->nbinds != d->n) error_at(a->pos, "%s has %d field%s, but this names %d", d->name, d->n, d->n == 1 ? "" : "s", a->nbinds);
+                test = LLVMBuildICmp(B, LLVMIntEQ, load(i64, s.v), ci(k), "");
+            } else test = compare(OP_EQ, s, value(a->lit, NULL), a->pos);
+            LLVMBuildCondBr(B, test, body, next);
+            at(body);
+        }
+        cx.block = next_block++;
+        for (int k = 0; k < a->nbinds; k++) {
+            Type *ft = resolve(d->types[k], false);
+            if (strcmp(a->binds[k], "_")) declare(a->binds[k], ft, Y_VALUE, load(ft->ll, offset(s.v, 16L * (k + 1))), true, a->pos);
+        }
+        if (values) {
+            v[i] = value(values[i], want ? want : t);
+            if (!t || (!can_coerce(v[i].t, t) && can_coerce(t, v[i].t))) t = v[i].t;
+            else if (!can_coerce(v[i].t, t)) error_at(values[i]->pos, "every case must give the same type, but this is %s and an earlier one is %s", v[i].t->name, t->name);
+            from[i] = LLVMGetInsertBlock(B);
+        } else { gen_block(bodies[i]); LLVMBuildBr(B, end); }
+        cx.scope = scope; cx.block = old;
+        if (next) at(next);
+    }
+    if (!done) {
+        if (en) for (int k = 0; k < s.t->def->n; k++) if (!seen[k]) error_at(pos, "this match doesn't handle %s; add it, or add an 'else' case", s.t->def->v[k].name);
+        if (en) LLVMBuildUnreachable(B);
+        else if (values) error_at(pos, "add an 'else' case, so there is always a value");
+        else LLVMBuildBr(B, end);
+    }
+    if (!values) { at(end); return (Val){&NONE, NULL}; }
+    V *in = xalloc(sizeof(V) * (size_t)n);
+    for (int i = 0; i < n; i++) { at(from[i]); in[i] = coerce(v[i], t, values[i]->pos); from[i] = LLVMGetInsertBlock(B); LLVMBuildBr(B, end); }
+    at(end);
+    V phi = LLVMBuildPhi(B, t->ll, "");
+    LLVMAddIncoming(phi, in, from, (unsigned)n);
+    return (Val){t, phi};
+}
 static Val gen_field(Expr *e) {
     const char *f = e->s;
     if (!strcmp(f, "before")) return gen_before(e->a, ci(1));
     if (!strcmp(f, "changes")) return (Val){&NUM, int_num(RT("dn_changes", cell_of(e->a, f)->v))};
     if (!strcmp(f, "history")) { Sym *s = cell_of(e->a, f); return (Val){list_of(s->t), RT("dn_history", s->v, cstr(s->t->desc))}; }
     Val a = value(e->a, NULL);
+    if (a.t->k == K_STRUCT) {
+        int i = field_index(a.t, f, e->pos);
+        Type *t = resolve(a.t->def->v[0].types[i], false);
+        return (Val){t, load(t->ll, offset(a.v, 16L * (i + 1)))};
+    }
+    if (a.t->k == K_MAP && !strcmp(f, "len")) return (Val){&NUM, int_num(load(i64, a.v))};
     if (a.t->k == K_VEC2 && !strcmp(f, "x")) return (Val){&REAL, part(a.v, 0)};
     if (a.t->k == K_VEC2 && !strcmp(f, "y")) return (Val){&REAL, part(a.v, 1)};
     if ((a.t->k == K_LIST || a.t->k == K_EMPTY) && !strcmp(f, "len")) return (Val){&NUM, int_num(load(i64, a.v))};
@@ -396,6 +551,8 @@ static Val gen(Expr *e, Type *want) {
             Sym *s = lookup(e->s);
             if (e->primes) error_at(e->pos, "write %s' with an argument, for example %s'(2)", e->s, e->s);
             if (s) return (Val){s->t, read_sym(s)};
+            { Type *t; int k; VariantDef *d = find_variant(e->s, &t, &k); if (d) { if (d->n) error_at(e->pos, "%s has fields: write %s(...)", e->s, e->s); return construct(d, t, k, NULL); } }
+            if (!strcmp(e->s, "i")) return (Val){&COMPLEX, LLVMConstStructInContext(C, (V[]){cr(0), cr(1)}, 2, false)};
             if (!strcmp(e->s, "pi")) return (Val){&REAL, cr(M_PI)};
             if (!strcmp(e->s, "tau")) return (Val){&REAL, cr(2 * M_PI)};
             if (!strcmp(e->s, "e")) return (Val){&REAL, cr(M_E)};
@@ -431,6 +588,7 @@ static Val gen(Expr *e, Type *want) {
         case E_NEG: {
             Val a = value(e->a, want);
             if (a.t->k == K_REAL) return (Val){&REAL, LLVMBuildFNeg(B, a.v, "")};
+            if (a.t->k == K_COMPLEX) return (Val){&COMPLEX, pair(tvec2, LLVMBuildFNeg(B, part(a.v, 0), ""), LLVMBuildFNeg(B, part(a.v, 1), ""))};
             if (a.t->k == K_NUM) {
                 V n = LLVMIsConstant(a.v) ? LLVMGetAggregateElement(a.v, 0) : NULL;
                 if (n) return (Val){&NUM, num_const(-LLVMConstIntGetSExtValue(n), LLVMConstIntGetSExtValue(LLVMGetAggregateElement(a.v, 1)))};
@@ -442,6 +600,9 @@ static Val gen(Expr *e, Type *want) {
         case E_FACT: return (Val){&NUM, RT("dn_num_fact", as(e->a, &NUM))};
         case E_IF: return gen_if(e, want);
         case E_LIST: return gen_list(e, want);
+        case E_MAP: return gen_map_literal(e, want);
+        case E_MATCH: return gen_match(e->a, e->arms, e->n, e->args, NULL, want, e->pos);
+        case E_LAMBDA: error_at(e->pos, "a function like this can only be given to map, filter, reduce and similar");
         case E_RANGE: {
             V a = as_int(e->a), b = as_int(e->b);
             return (Val){list_of(&NUM), RT("dn_range", a, e->op ? LLVMBuildSub(B, b, ci(1), "") : b)};
@@ -458,6 +619,8 @@ static Val gen(Expr *e, Type *want) {
                 V r = as_int(e->b), c = as_int(e->c);
                 return (Val){&REAL, RT("dn_mat_at", a.v, r, c)};
             }
+            if (a.t->k == K_MAP && !e->c) return (Val){a.t->elem, load(a.t->elem->ll, RT("dn_map_at", a.v, slot_of(as(e->b, a.t->key)), cstr(a.t->desc)))};
+            if (a.t->k == K_TEXT && !e->c) { V k = as_int(e->b); return (Val){&TEXT, RT("dn_text_slice", a.v, k, LLVMBuildAdd(B, k, ci(1), ""))}; }
             if (a.t->k != K_LIST || e->c) error_at(e->pos, "%s can't be indexed like this", a.t->name);
             return (Val){a.t->elem, load(a.t->elem->ll, RT("dn_list_at", a.v, as_int(e->b), ci(stride(a.t->elem))))};
         }
@@ -482,22 +645,29 @@ static V address(Expr *e, V root, Sym *s, Type **t) {
     if (e->kind == E_ID) { *t = s->t; return root; }
     V a = address(e->a, root, s, t);
     if (e->kind == E_FIELD) {
+        if ((*t)->k == K_STRUCT) {
+            int i = field_index(*t, e->s, e->pos);
+            *t = resolve((*t)->def->v[0].types[i], false);
+            return offset(load(ptr, a), 16L * (i + 1));
+        }
         if ((*t)->k == K_VEC2 && (!strcmp(e->s, "x") || !strcmp(e->s, "y"))) { *t = &REAL; return offset(a, e->s[0] == 'y' ? 8 : 0); }
         error_at(e->pos, ".%s of %s can't be changed", e->s, (*t)->name);
+    }
+    if ((*t)->k == K_MAP && !e->c) {
+        Type *m = *t;
+        *t = m->elem;
+        V k = slot_of(as(e->b, m->key));
+        return RT("dn_map_put", load(ptr, a), k, cstr(m->desc));
     }
     if ((*t)->k != K_LIST || e->c) error_at(e->pos, "items of %s can't be changed", (*t)->name);
     *t = (*t)->elem;
     return RT("dn_list_at", load(ptr, a), as_int(e->b), ci(stride(*t)));
 }
-static Place open_place(Expr *e) {
+static Place open_place(Expr *e, bool overwrite) {
     Place p = {.root = root_of(e)};
     if (p.root->kind == Y_CELL) {   // work on a copy, then assign it as a whole
         p.temp = alloca_(tnum);
-        if (e->kind != E_ID || p.root->t->k == K_LIST) {
-            V v = read_sym(p.root);
-            if (p.root->t->k == K_LIST) v = RT("dn_list_copy", v, cstr(p.root->t->desc + 1));
-            LLVMBuildStore(B, v, p.temp);
-        }
+        if (e->kind != E_ID || !overwrite) LLVMBuildStore(B, copy_val(read_sym(p.root), p.root->t), p.temp);
         p.addr = address(e, p.temp, p.root, &p.t);
     } else p.addr = address(e, p.root->v, p.root, &p.t);
     return p;
@@ -530,7 +700,7 @@ static Inst *instance(Func *f, Type **types, int n, Pos p) {
         for (int i = 0; i < n; i++) declare(f->params[i], types[i], Y_VALUE, LLVMGetParam(in->fn, (unsigned)i), true, f->pos);
         Val v = value(f->expr, NULL);
         bool ok = v.t == guess;
-        if (ok) LLVMBuildRet(B, v.v); else LLVMBuildUnreachable(B);
+        if (ok) LLVMBuildRet(B, own(v.v, v.t, f->expr)); else LLVMBuildUnreachable(B);
         leave(old);
         if (ok) break;
         LLVMReplaceAllUsesWith(in->fn, LLVMGetUndef(ptr));
@@ -566,6 +736,7 @@ static Val call_user(Func *f, Val *a, Expr *e) {
     return (Val){in->ret, r};
 }
 static Val call_args(Func *f, Expr *e) {
+    for (int i = 0; i < e->nnames; i++) if (e->names[i]) error_at(e->args[i]->pos, "only structs and enums take values by name");
     Val *a = xalloc(sizeof(Val) * (size_t)(e->n + 1));
     for (int i = 0; i < e->n; i++) a[i] = value(e->args[i], f->ptypes && i < f->n ? resolve(f->ptypes[i], f->kind == F_EXTERN) : NULL);
     return call_user(f, a, e);
@@ -577,6 +748,15 @@ static Func *func_arg(Expr *e) {
 }
 // A plain double -> double function around f, for the calculus routines.
 static V real_function(Expr *e) {
+    if (e->kind == E_LAMBDA) {
+        if (e->nnames != 1) error_at(e->pos, "this needs a function of one variable");
+        V w = LLVMAddFunction(M, "wrap", LLVMFunctionType(f64, &f64, 1, false));
+        Ctx old = enter(w, &REAL);
+        declare(e->names[0], &REAL, Y_VALUE, LLVMGetParam(w, 0), true, e->pos);
+        LLVMBuildRet(B, as(e->a, &REAL));
+        leave(old);
+        return w;
+    }
     Func *f = func_arg(e);
     V w = LLVMAddFunction(M, "wrap", LLVMFunctionType(f64, &f64, 1, false));
     Ctx old = enter(w, &REAL);
@@ -586,34 +766,209 @@ static V real_function(Expr *e) {
     leave(old);
     return w;
 }
-static Val gen_map(Expr *e) {
-    need(e, 2, "map(f, list)");
-    Func *f = func_arg(e->args[0]);
-    Val l = value(e->args[1], NULL);
-    if (l.t->k != K_LIST) error_at(e->args[1]->pos, "map needs a list, but this is %s", l.t->name);
-    V n = load(i64, l.v), src = load(ptr, offset(l.v, 16));
-    BB pre = LLVMGetInsertBlock(B), loop = block("map"), body = block("mapbody"), end = block("mapend");
-    at(loop);
-    V i = LLVMBuildPhi(B, i64, "");
-    LLVMBuildCondBr(B, LLVMBuildICmp(B, LLVMIntSLT, i, n, ""), body, end);
+static bool is_func(Expr *e) { return e->kind == E_LAMBDA || (e->kind == E_ID && !lookup(e->s) && find_func(e->s)); }
+// Calls a function argument. Lambdas are expanded in place, so they can use surrounding variables.
+static Val apply(Expr *fe, Val *a, int n, Pos pos) {
+    Val r;
+    if (fe->kind == E_LAMBDA) {
+        if (fe->nnames != n) error_at(fe->pos, "this function needs %d parameter%s here", n, n == 1 ? "" : "s");
+        Sym *scope = cx.scope; int old = cx.block;
+        bool top = cx.top;
+        cx.block = next_block++;
+        for (int i = 0; i < n; i++) declare(fe->names[i], a[i].t, Y_VALUE, a[i].v, true, fe->pos);
+        r = value(fe->a, NULL);
+        r.v = own(r.v, r.t, fe->a);
+        cx.scope = scope; cx.block = old; cx.top = top;
+        return r;
+    }
+    Expr **args = xalloc(sizeof(Expr *) * (size_t)n);
+    for (int i = 0; i < n; i++) args[i] = fe;
+    Expr c = {.kind = E_CALL, .pos = pos, .n = n, .args = args};
+    r = call_user(func_arg(fe), a, &c);
+    if (r.t->k == K_NONE) error_at(fe->pos, "this function doesn't return a value");
+    return r;
+}
+// A loop over 0..n-1. Code that must run before it can still be added at l.pre until loop_end.
+typedef struct { V n, addr, i; BB pre, loop, end; } Loop;
+static Loop loop_begin(V n) {
+    Loop l = {.n = n, .addr = alloca_(i64), .pre = LLVMGetInsertBlock(B), .loop = block("each"), .end = block("eachend")};
+    BB body = block("eachbody");
+    at(l.loop);
+    l.i = load(i64, l.addr);
+    LLVMBuildCondBr(B, LLVMBuildICmp(B, LLVMIntSLT, l.i, n, ""), body, l.end);
     at(body);
-    V o = LLVMBuildMul(B, i, ci(stride(l.t->elem)), "");
-    Val x = {l.t->elem, load(l.t->elem->ll, LLVMBuildGEP2(B, i8, src, &o, 1, ""))};
-    Expr c = {.kind = E_CALL, .pos = e->pos, .n = 1, .args = &e->args[1]};
-    Val r = call_user(f, &x, &c);
-    if (r.t->k == K_NONE) error_at(e->pos, "%s doesn't return a value", f->name);
-    BB body_end = LLVMGetInsertBlock(B);
-    at(pre);
-    V out = RT("dn_list", n, cstr(r.t->desc)), dst = load(ptr, offset(out, 16));
-    LLVMBuildBr(B, loop);
-    at(body_end);
-    V o2 = LLVMBuildMul(B, i, ci(stride(r.t)), "");
-    LLVMBuildStore(B, r.v, LLVMBuildGEP2(B, i8, dst, &o2, 1, ""));
-    V next = LLVMBuildAdd(B, i, ci(1), "");
-    LLVMBuildBr(B, loop);
-    LLVMAddIncoming(i, (V[]){ci(0), next}, (BB[]){pre, body_end}, 2);
-    at(end);
+    return l;
+}
+static void loop_end(Loop l) {
+    LLVMBuildStore(B, LLVMBuildAdd(B, l.i, ci(1), ""), l.addr);
+    LLVMBuildBr(B, l.loop);
+    at(l.pre);
+    LLVMBuildStore(B, ci(0), l.addr);
+    LLVMBuildBr(B, l.loop);
+    at(l.end);
+}
+static V item_at(V data, V i, Type *t) { V o = LLVMBuildMul(B, i, ci(stride(t)), ""); return LLVMBuildGEP2(B, i8, data, &o, 1, ""); }
+static Val as_list(Expr *e, const char *f) {
+    Val l = value(e, NULL);
+    if (l.t->k != K_LIST) error_at(e->pos, "%s needs a list, but this is %s", f, l.t->name);
+    return l;
+}
+static Val map_list(Expr *fe, Val l, Pos pos) {
+    V src = load(ptr, offset(l.v, 16));
+    Loop lp = loop_begin(load(i64, l.v));
+    Val x = {l.t->elem, load(l.t->elem->ll, item_at(src, lp.i, l.t->elem))}, r = apply(fe, &x, 1, pos);
+    BB cur = LLVMGetInsertBlock(B);
+    at(lp.pre);
+    V out = RT("dn_list", lp.n, cstr(r.t->desc)), dst = load(ptr, offset(out, 16));
+    at(cur);
+    LLVMBuildStore(B, r.v, item_at(dst, lp.i, r.t));
+    loop_end(lp);
     return (Val){list_of(r.t), out};
+}
+// The larger built-ins: lists, maps, text, complex numbers, files, plots.
+static bool gen_builtin2(Expr *e, Type *want, Val *out) {
+    const char *f = e->a->s;
+    Expr **x = e->args;
+    #define IS(name) (!strcmp(f, name))
+    #define OUT(type, ...) do { *out = (Val){type, __VA_ARGS__}; return true; } while (0)
+    if (IS("map") || IS("filter") || IS("any") || IS("all") || IS("sort_by")) {
+        need(e, 2, fmt_str("list.%s(x => ...)", f));
+        bool first = is_func(x[0]);     // map(f, list) and list.map(f) both work
+        Expr *fe = x[!first], *le = x[first];
+        if (!is_func(fe)) error_at(fe->pos, "%s needs a function here, for example: x => x^2", f);
+        Val l = as_list(le, f);
+        if (IS("map")) { *out = map_list(fe, l, e->pos); return true; }
+        if (IS("sort_by")) {
+            Val k = map_list(fe, l, e->pos);
+            if (!is_scalar(k.t->elem) && k.t->elem->k != K_TEXT) error_at(fe->pos, "sort_by needs a number or text to sort by, not %s", k.t->elem->name);
+            OUT(l.t, RT("dn_sort_by", l.v, cstr(l.t->desc + 1), k.v, cstr(k.t->desc + 1)));
+        }
+        bool filter = IS("filter"), all = IS("all");
+        V res = filter ? RT("dn_list", ci(0), cstr("n")) : alloca_(i1), src = load(ptr, offset(l.v, 16));
+        if (!filter) LLVMBuildStore(B, cb(all), res);
+        Loop lp = loop_begin(load(i64, l.v));
+        Val v = {l.t->elem, load(l.t->elem->ll, item_at(src, lp.i, l.t->elem))}, r = apply(fe, &v, 1, e->pos);
+        if (r.t->k != K_BOOL) error_at(fe->pos, "%s needs a yes/no question, for example: x => x > 0", f);
+        if (filter) {
+            BB yes = block("keep"), no = block("skip");
+            LLVMBuildCondBr(B, r.v, yes, no);
+            at(yes); LLVMBuildStore(B, copy_val(v.v, v.t), RT("dn_list_push", res, cstr(l.t->desc + 1))); LLVMBuildBr(B, no);
+            at(no);
+        } else {
+            V old = load(i1, res);
+            LLVMBuildStore(B, all ? LLVMBuildAnd(B, old, r.v, "") : LLVMBuildOr(B, old, r.v, ""), res);
+        }
+        loop_end(lp);
+        if (filter) OUT(l.t, res);
+        OUT(&BOOL, load(i1, res));
+    }
+    if (IS("reduce")) {
+        need(e, 3, "list.reduce(start, (total, x) => ...)");
+        bool first = is_func(x[0]);
+        Expr *fe = first ? x[0] : x[2], *le = first ? x[1] : x[0], *se = first ? x[2] : x[1];
+        if (!is_func(fe)) error_at(fe->pos, "reduce needs a function here, for example: (total, x) => total + x");
+        Val l = as_list(le, f), start = value(se, want);
+        if (start.t->k == K_EMPTY) error_at(se->pos, "I can't tell what goes in this empty list; put it in a variable with a type first");
+        if (want && can_coerce(start.t, want)) start = (Val){want, coerce(start, want, se->pos)};
+        V acc = alloca_(start.t->ll), src = load(ptr, offset(l.v, 16));
+        LLVMBuildStore(B, own(start.v, start.t, se), acc);
+        Loop lp = loop_begin(load(i64, l.v));
+        Val a[2] = {{start.t, load(start.t->ll, acc)}, {l.t->elem, load(l.t->elem->ll, item_at(src, lp.i, l.t->elem))}};
+        LLVMBuildStore(B, coerce(apply(fe, a, 2, e->pos), start.t, fe->pos), acc);
+        loop_end(lp);
+        OUT(start.t, load(start.t->ll, acc));
+    }
+    if (IS("contains") || IS("has") || IS("find")) {
+        need(e, 2, fmt_str("x.%s(item)", f));
+        Val a = value(x[0], NULL);
+        bool pos = IS("find");
+        if (a.t->k == K_MAP && !pos) OUT(&BOOL, LLVMBuildIsNotNull(B, RT("dn_map_find", a.v, slot_of(as(x[1], a.t->key)), cstr(a.t->desc)), ""));
+        V i = NULL;
+        if (a.t->k == K_TEXT) i = RT("dn_text_find", a.v, as(x[1], &TEXT));
+        else if (a.t->k == K_LIST) i = RT("dn_list_find", a.v, slot_of(as(x[1], a.t->elem)), cstr(a.t->desc + 1));
+        else error_at(x[0]->pos, "%s doesn't work on %s", f, a.t->name);
+        if (pos) OUT(&NUM, int_num(i));
+        OUT(&BOOL, LLVMBuildICmp(B, LLVMIntSGE, i, ci(0), ""));
+    }
+    if (IS("get")) {
+        need(e, 3, "map.get(key, default)");
+        Val m = value(x[0], NULL);
+        if (m.t->k != K_MAP) error_at(x[0]->pos, "get needs a map, but this is %s", m.t->name);
+        V p = RT("dn_map_find", m.v, slot_of(as(x[1], m.t->key)), cstr(m.t->desc)), d = slot_of(as(x[2], m.t->elem));
+        OUT(m.t->elem, copy_val(load(m.t->elem->ll, LLVMBuildSelect(B, LLVMBuildIsNull(B, p, ""), d, p, "")), m.t->elem));
+    }
+    if (IS("keys") || IS("values")) {
+        need(e, 1, fmt_str("map.%s()", f));
+        Val m = value(x[0], NULL);
+        if (m.t->k != K_MAP) error_at(x[0]->pos, "%s needs a map, but this is %s", f, m.t->name);
+        OUT(list_of(IS("keys") ? m.t->key : m.t->elem), RT(IS("keys") ? "dn_map_keys" : "dn_map_vals", m.v, cstr(m.t->desc)));
+    }
+    if (IS("slice")) {
+        need(e, 3, "x.slice(from, to), where 'to' isn't included");
+        Val a = value(x[0], NULL);
+        V i = as_int(x[1]), j = as_int(x[2]);
+        if (a.t->k == K_TEXT) OUT(&TEXT, RT("dn_text_slice", a.v, i, j));
+        if (a.t->k == K_LIST) OUT(a.t, RT("dn_list_slice", a.v, i, j, cstr(a.t->desc + 1)));
+        error_at(x[0]->pos, "slice doesn't work on %s", a.t->name);
+    }
+    if (IS("reverse")) {
+        need(e, 1, "x.reverse()");
+        Val a = value(x[0], NULL);
+        if (a.t->k == K_TEXT) OUT(&TEXT, RT("dn_text_reverse", a.v));
+        if (a.t->k == K_LIST) OUT(a.t, RT("dn_list_reverse", a.v, cstr(a.t->desc + 1)));
+        error_at(x[0]->pos, "reverse doesn't work on %s", a.t->name);
+    }
+    if (IS("split")) { need(e, 2, "text.split(separator)"); V a = as(x[0], &TEXT), b = as(x[1], &TEXT); OUT(list_of(&TEXT), RT("dn_text_split", a, b)); }
+    if (IS("trim")) { need(e, 1, "text.trim()"); OUT(&TEXT, RT("dn_text_trim", as(x[0], &TEXT))); }
+    if (IS("upper") || IS("lower")) { need(e, 1, fmt_str("text.%s()", f)); OUT(&TEXT, RT("dn_text_case", as(x[0], &TEXT), cb(IS("upper")))); }
+    if (IS("replace")) { need(e, 3, "text.replace(old, new)"); V a = as(x[0], &TEXT), b = as(x[1], &TEXT), c = as(x[2], &TEXT); OUT(&TEXT, RT("dn_text_replace", a, b, c)); }
+    if (IS("starts") || IS("ends")) { need(e, 2, fmt_str("text.%s(part)", f)); V a = as(x[0], &TEXT), b = as(x[1], &TEXT); OUT(&BOOL, RT("dn_text_edge", a, b, cb(IS("ends")))); }
+    if (IS("re") || IS("im") || IS("conj") || IS("arg")) {
+        need(e, 1, fmt_str("%s(z)", f));
+        V z = as(x[0], &COMPLEX);
+        if (IS("re")) OUT(&REAL, part(z, 0));
+        if (IS("im")) OUT(&REAL, part(z, 1));
+        if (IS("arg")) OUT(&REAL, libm("atan2", 2, (V[]){part(z, 1), part(z, 0)}));
+        OUT(&COMPLEX, pair(tvec2, part(z, 0), LLVMBuildFNeg(B, part(z, 1), "")));
+    }
+    if (IS("fft") || IS("ifft")) { need(e, 1, fmt_str("%s(list)", f)); OUT(list_of(&COMPLEX), RT("dn_fft", as(x[0], list_of(&COMPLEX)), cb(IS("ifft")))); }
+    if (IS("roots")) { need(e, 1, "roots([1, 0, -4]) for x^2 - 4"); OUT(list_of(&COMPLEX), RT("dn_roots", as(x[0], list_of(&REAL)))); }
+    if (IS("read_file")) { need(e, 1, "read_file(path)"); OUT(&TEXT, RT("dn_read_file", as(x[0], &TEXT))); }
+    if (IS("write_file") || IS("append_file")) {
+        need(e, 2, fmt_str("%s(path, text)", f));
+        V a = as(x[0], &TEXT), b = as(x[1], &TEXT);
+        RT("dn_write_file", a, b, cb(IS("append_file")));
+        OUT(&NONE, NULL);
+    }
+    if (IS("file_exists")) { need(e, 1, "file_exists(path)"); OUT(&BOOL, RT("dn_file_exists", as(x[0], &TEXT))); }
+    if (IS("args")) { need(e, 0, "args()"); OUT(list_of(&TEXT), call_rt("dn_args", 0, NULL)); }
+    if (IS("clock")) { need(e, 0, "clock()"); OUT(&REAL, call_rt("dn_clock", 0, NULL)); }
+    if (IS("formula")) {
+        need(e, 1, "formula(f) or formula(f')");
+        if (x[0]->kind == E_LAMBDA) OUT(&TEXT, cstr(formula(simplify(x[0]->a))));
+        Func *g = func_arg(x[0]);
+        if (g->kind != F_MATH) error_at(x[0]->pos, "only functions written as %s(x) = ... have a formula", g->name);
+        OUT(&TEXT, cstr(formula(simplify(g->expr))));
+    }
+    if (IS("plot")) {   // plot(f, g, from, to) or plot(f, from, to, "file.png")
+        int n = 0;
+        while (n < e->n && is_func(x[n])) n++;
+        if (!n || n > 8 || (e->n != n + 2 && e->n != n + 3)) error_at(e->pos, "usage: plot(f, from, to), with up to 8 functions and optionally a .png file name at the end");
+        V fns = alloca_(LLVMArrayType2(ptr, (unsigned)n)), names = alloca_(LLVMArrayType2(ptr, (unsigned)n));
+        for (int i = 0; i < n; i++) {
+            LLVMBuildStore(B, real_function(x[i]), offset(fns, 8L * i));
+            LLVMBuildStore(B, cstr(x[i]->kind == E_ID ? fmt_str("%s%.*s", x[i]->s, x[i]->primes, "\'\'\'\'\'\'\'\'") : formula(x[i]->a)), offset(names, 8L * i));
+        }
+        V a = as(x[n], &REAL), b = as(x[n + 1], &REAL), file = e->n == n + 3 ? as(x[n + 2], &TEXT) : LLVMConstNull(ptr);
+        LT ft = LLVMFunctionType(tvoid, (LT[]){ptr, ptr, i32, f64, f64, ptr}, 6, false);
+        V g = LLVMGetNamedFunction(M, "dng_plot");
+        if (!g) g = LLVMAddFunction(M, "dng_plot", ft);
+        info.game = true;
+        LLVMBuildCall2(B, ft, g, (V[]){fns, names, ci32(n), a, b, file}, 6, "");
+        OUT(&NONE, NULL);
+    }
+    return false;
+    #undef IS
 }
 static Val gen_builtin(Expr *e, Type *want) {
     const char *f = e->a->s;
@@ -629,7 +984,13 @@ static Val gen_builtin(Expr *e, Type *want) {
         {"sinh", "sinh"}, {"cosh", "cosh"}, {"tanh", "tanh"}, {"exp", "exp"}, {"ln", "log"}, {"log10", "log10"}, {"sqrt", "sqrt"}};
     for (int i = 0; i < 13; i++) if (IS(m1[i][0])) {
         need(e, 1, fmt_str("%s(x)", f));
-        V a = as(x[0], &REAL);
+        Val c = value(x[0], NULL);
+        if (c.t->k == K_COMPLEX) {
+            const char *k = IS("exp") ? "e" : IS("ln") ? "l" : IS("sqrt") ? "q" : IS("sin") ? "s" : IS("cos") ? "c" : IS("tan") ? "t" : NULL;
+            if (!k) error_at(e->pos, "%s doesn't work on complex numbers", f);
+            R(&COMPLEX, RT("dn_c_fn", c.v, ci32(*k)));
+        }
+        V a = coerce(c, &REAL, x[0]->pos);
         R(&REAL, libm(m1[i][1], 1, &a));
     }
     if (IS("atan2")) { need(e, 2, "atan2(y, x)"); V a[2]; a[0] = as(x[0], &REAL); a[1] = as(x[1], &REAL); R(&REAL, libm("atan2", 2, a)); }
@@ -637,6 +998,7 @@ static Val gen_builtin(Expr *e, Type *want) {
         need(e, 1, "abs(x)");
         Val a = value(x[0], NULL);
         if (a.t->k == K_NUM) R(&NUM, RT("dn_num_abs", a.v));
+        if (a.t->k == K_COMPLEX) R(&REAL, libm("hypot", 2, (V[]){part(a.v, 0), part(a.v, 1)}));
         V r = coerce(a, &REAL, x[0]->pos);
         R(&REAL, libm("fabs", 1, &r));
     }
@@ -669,7 +1031,7 @@ static Val gen_builtin(Expr *e, Type *want) {
         need(e, 1, "real(x)");
         Val a = value(x[0], NULL);
         if (a.t->k == K_TEXT) a = (Val){&NUM, RT("dn_num_parse", a.v)};
-        if (a.t->k == K_LIST) R(list_of(&REAL), coerce(a, list_of(&REAL), x[0]->pos));
+        if (a.t->k == K_LIST) R(list_of(&REAL), a.t->elem->k == K_REAL ? copy_val(a.v, a.t) : coerce(a, list_of(&REAL), x[0]->pos));
         R(&REAL, coerce(a, &REAL, x[0]->pos));
     }
     if (IS("num")) {
@@ -712,7 +1074,7 @@ static Val gen_builtin(Expr *e, Type *want) {
         LLVMBuildCondBr(B, LLVMBuildICmp(B, LLVMIntSLT, i, n, ""), body, end);
         at(body);
         V o = LLVMBuildMul(B, i, ci(stride(v.t)), "");
-        V item = v.t->k == K_LIST ? RT("dn_list_copy", v.v, cstr(v.t->desc + 1)) : v.v;
+        V item = copy_val(v.v, v.t);
         LLVMBuildStore(B, item, LLVMBuildGEP2(B, i8, data, &o, 1, ""));
         V next = LLVMBuildAdd(B, i, ci(1), "");
         LLVMBuildBr(B, loop);
@@ -730,6 +1092,7 @@ static Val gen_builtin(Expr *e, Type *want) {
     if (IS("merge") || IS("join")) {
         need(e, 2, fmt_str("%s(left, right)", f));
         Val a = value(x[0], want), b = value(x[1], a.t);
+        if (IS("join") && b.t->k == K_TEXT) R(&TEXT, RT("dn_text_join", coerce(a, list_of(&TEXT), x[0]->pos), b.v));
         Type *t = can_coerce(a.t, b.t) ? b.t : a.t;
         if (t->k != K_LIST) error_at(x[0]->pos, "%s needs two lists", f);
         if (IS("merge") && !is_scalar(t->elem) && t->elem->k != K_TEXT) error_at(e->pos, "merge needs lists of numbers or text");
@@ -772,7 +1135,7 @@ static Val gen_builtin(Expr *e, Type *want) {
     if (IS("solve")) { need(e, 2, "solve(A, b)"); V a = as(x[0], &MAT), b = as(x[1], list_of(&REAL)); R(list_of(&REAL), RT("dn_solve", a, b)); }
     if (IS("integral")) { need(e, 3, "integral(f, from, to)"); V g = real_function(x[0]), a = as(x[1], &REAL), b = as(x[2], &REAL); R(&REAL, RT("dn_integral", g, a, b)); }
     if (IS("root")) { need(e, 2, "root(f, starting_guess)"); V g = real_function(x[0]), a = as(x[1], &REAL); R(&REAL, RT("dn_find_root", g, a)); }
-    if (IS("map")) return gen_map(e);
+    { Val r; if (gen_builtin2(e, want, &r)) return r; }
     if (IS("stop")) {
         need(e, 1, "stop(\"message\")");
         RT("dn_fail_msg", as(x[0], &TEXT));
@@ -791,10 +1154,10 @@ static Val gen_builtin(Expr *e, Type *want) {
 // Game functions live in runtime/game.c. Signature letters: v vec2, r real, t text, n whole number; result b, r, v or - for nothing.
 static const struct { const char *name, *sig; } game_fns[] = {
     {"window.start", "-nnt"}, {"window.open", "b"}, {"window.dt", "r"}, {"window.time", "r"}, {"window.close", "-"}, {"window.screenshot", "-t"},
-    {"draw.clear", "-t"}, {"draw.circle", "-vrt"}, {"draw.ring", "-vrrt"}, {"draw.rect", "-vvt"}, {"draw.line", "-vvrt"}, {"draw.heart", "-vrt"}, {"draw.text", "-tvrt"}, {"draw.text_width", "rtr"},
+    {"draw.clear", "-t"}, {"draw.circle", "-vrt"}, {"draw.triangle", "-vvvt"}, {"draw.image", "-tvr"}, {"sound.tone", "-rr"}, {"sound.play", "-t"}, {"key.released", "bt"}, {"draw.ring", "-vrrt"}, {"draw.rect", "-vvt"}, {"draw.line", "-vvrt"}, {"draw.heart", "-vrt"}, {"draw.text", "-tvrt"}, {"draw.text_width", "rtr"},
     {"key.down", "bt"}, {"key.pressed", "bt"}, {"mouse.pos", "v"}, {"mouse.down", "b"}, {"mouse.pressed", "b"},
 };
-static bool is_game(const char *s) { return !strcmp(s, "window") || !strcmp(s, "draw") || !strcmp(s, "key") || !strcmp(s, "mouse"); }
+static bool is_game(const char *s) { return !strcmp(s, "window") || !strcmp(s, "draw") || !strcmp(s, "key") || !strcmp(s, "mouse") || !strcmp(s, "sound"); }
 static Val gen_game(Expr *e) {
     char *name = fmt_str("%s.%s", e->a->a->s, e->a->s);
     for (size_t i = 0; i < sizeof game_fns / sizeof *game_fns; i++) {
@@ -828,9 +1191,10 @@ static Val gen_call(Expr *e, Type *want) {
         if (!strcmp(m, "push")) {
             need(e, 1, "list.push(value)");
             Sym *s = root_of(obj);
-            Type *hint = obj->kind == E_ID && s->t->k == K_LIST ? s->t->elem : NULL;
+            Type *hint = NULL;
+            if (obj->kind == E_ID && s->t->k == K_LIST) hint = s->t->elem;
             Val v = value(e->args[0], hint);
-            Place p = open_place(obj);
+            Place p = open_place(obj, false);
             if (p.t->k != K_LIST) error_at(e->pos, "push needs a list, but this is %s", p.t->name);
             V x = own(coerce(v, p.t->elem, e->args[0]->pos), p.t->elem, e->args[0]);
             LLVMBuildStore(B, x, RT("dn_list_push", load(ptr, p.addr), cstr(p.t->desc + 1)));
@@ -839,18 +1203,37 @@ static Val gen_call(Expr *e, Type *want) {
         }
         if (!strcmp(m, "pop")) {
             need(e, 0, "list.pop()");
-            Place p = open_place(obj);
+            Place p = open_place(obj, false);
             if (p.t->k != K_LIST) error_at(e->pos, "pop needs a list, but this is %s", p.t->name);
             V x = load(p.t->elem->ll, RT("dn_list_pop", load(ptr, p.addr), cstr(p.t->desc + 1)));
             close_place(p, NULL, 0);
             return (Val){p.t->elem, x};
         }
-        error_at(e->a->pos, "I don't know a function called '.%s(...)'", m);
+        if (!strcmp(m, "remove")) {
+            need(e, 1, "list.remove(index) or map.remove(key)");
+            Place p = open_place(obj, false);
+            if (p.t->k == K_MAP) RT("dn_map_remove", load(ptr, p.addr), slot_of(as(e->args[0], p.t->key)), cstr(p.t->desc));
+            else if (p.t->k == K_LIST) RT("dn_list_remove", load(ptr, p.addr), as_int(e->args[0]), cstr(p.t->desc + 1));
+            else error_at(e->pos, "remove needs a list or a map, but this is %s", p.t->name);
+            close_place(p, NULL, 0);
+            return (Val){&NONE, NULL};
+        }
+        // x.f(a) is another way to write f(x, a)
+        Expr *c = mk(E_CALL, e->pos);
+        c->a = mk_id(m, e->a->pos);
+        c->n = e->n + 1;
+        c->args = xalloc(sizeof(Expr *) * (size_t)c->n);
+        c->args[0] = obj;
+        for (int i = 0; i < e->n; i++) c->args[i + 1] = e->args[i];
+        for (int i = 0; i < e->nnames; i++) if (e->names[i]) error_at(e->args[i]->pos, "only structs and enums take values by name");
+        return gen_call(c, want);
     }
     Func *f = find_func(e->a->s);
     if (f && e->a->primes) f = derivative_of(f, e->a->primes, e->pos);
     else if (e->a->primes) error_at(e->pos, "only your own functions have derivatives: define g(x) = %s(x), then use g'", e->a->s);
     if (f) return call_args(f, e);
+    { Type *t; int k; VariantDef *d = find_variant(e->a->s, &t, &k); if (d) return construct(d, t, k, e); }
+    for (int i = 0; i < e->nnames; i++) if (e->names[i]) error_at(e->args[i]->pos, "only structs and enums take values by name");
     if (lookup(e->a->s)) error_at(e->pos, "%s is a variable, not a function; to multiply, write %s * (...)", e->a->s, e->a->s);
     return gen_builtin(e, want);
 }
@@ -858,6 +1241,7 @@ static Val gen_call(Expr *e, Type *want) {
 // ---------- bonds ----------
 static void collect_ids(Expr *e, NameList **l) {
     if (!e) return;
+    if (e->kind == E_MATCH || e->kind == E_LAMBDA) error_at(e->pos, "this is too complicated for a bond; put it in a function");
     if (e->kind == E_ID) {
         for (NameList *n = *l; n; n = n->next) if (!strcmp(n->name, e->s)) return;
         NameList *n = xalloc(sizeof *n); n->name = e->s; n->next = *l; *l = n;
@@ -881,7 +1265,7 @@ static void bind(Sym **v, int n, V vars, int target, V with) {
         V x = i == target && with ? with : load(v[i]->t->ll, load(ptr, offset(vars, 8L * i)));
         if (i == target && !with && v[i]->t->k == K_NUM)   // unknown so far: read as 0
             x = LLVMBuildSelect(B, LLVMBuildICmp(B, LLVMIntEQ, part(x, 1), ci(0), ""), LLVMBuildSelect(B, LLVMBuildICmp(B, LLVMIntEQ, part(x, 0), ci(0), ""), num_const(0, 1), x, ""), x, "");
-        declare(v[i]->name, v[i]->t, Y_VALUE, x, true, (Pos){0, 0});
+        declare(v[i]->name, v[i]->t, Y_VALUE, x, true, (Pos){0});
     }
 }
 static V residual(Stmt *s, Type *t) {
@@ -1007,14 +1391,14 @@ static void gen_var(Stmt *s) {
     }
     for (int i = 0; i < s->n; i++) {
         bool cell = s->remember || in_list(cx.bonded, s->names[i]);
-        V init = s->a ? (i && t->k == K_LIST ? RT("dn_list_copy", v.v, cstr(t->desc + 1)) : own(v.v, t, s->a)) : NULL;
+        V init = s->a ? (i ? copy_val(v.v, t) : own(v.v, t, s->a)) : NULL;
         V mem = storage(t, cell, s->names[i]);
         Sym *y = declare(s->names[i], t, cell ? Y_CELL : Y_MEM, mem, false, s->npos[i]);
         y->remember = s->remember;
         if (cell) {
             RT("dn_cell_init", mem, cstr(y->name), cb(s->remember), ci(s->limit));
             if (init) { V tmp = alloca_(tnum); LLVMBuildStore(B, init, tmp); RT("dn_cell_set", mem, tmp, LLVMConstNull(ptr), ci32(0)); }
-        } else LLVMBuildStore(B, init ? init : t->k == K_LIST ? RT("dn_list", ci(0), cstr("n")) : zero(t), mem);
+        } else LLVMBuildStore(B, init ? init : is_ref(t) ? RT("dn_zero_ref", cstr(t->desc)) : zero(t), mem);
     }
 }
 static void gen_set(Stmt *s) {
@@ -1031,9 +1415,10 @@ static void gen_set(Stmt *s) {
         }
     }
     Type *hint = s->a->kind == E_ID ? root->t : NULL;
-    if (s->a->kind == E_INDEX && s->a->a->kind == E_ID && root->t->k == K_LIST) hint = root->t->elem;
+    if (s->a->kind == E_INDEX && s->a->a->kind == E_ID && (root->t->k == K_LIST || root->t->k == K_MAP)) hint = root->t->elem;
+    if (s->a->kind == E_FIELD && s->a->a->kind == E_ID && root->t->k == K_STRUCT) hint = resolve(root->t->def->v[0].types[field_index(root->t, s->a->s, s->a->pos)], false);
     Val v = s->op ? arith(s->op, value(s->a, NULL), value(s->b, NULL), s->a->pos) : value(s->b, hint);
-    Place p = open_place(s->a);
+    Place p = open_place(s->a, true);
     V x = coerce(v, p.t, s->b->pos);
     LLVMBuildStore(B, s->op ? x : own(x, p.t, s->b), p.addr);
     close_place(p, keep, s->n);
@@ -1046,7 +1431,9 @@ static void gen_for(Stmt *s) {
     if (range) { lo = as_int(s->a->a); hi = as_int(s->a->b); if (!s->a->op) hi = LLVMBuildAdd(B, hi, ci(1), ""); }
     else {
         l = value(s->a, NULL);
-        if (l.t->k != K_LIST) error_at(s->a->pos, "for goes through a list or a range like 1..10, but this is %s", l.t->name);
+        if (l.t->k == K_MAP) l = (Val){list_of(l.t->key), RT("dn_map_keys", l.v, cstr(l.t->desc))};
+        if (l.t->k == K_TEXT) l = (Val){list_of(&TEXT), RT("dn_text_split", l.v, cstr(""))};
+        if (l.t->k != K_LIST) error_at(s->a->pos, "for goes through a list, map, text or a range like 1..10, but this is %s", l.t->name);
         hi = load(i64, l.v); data = load(ptr, offset(l.v, 16));
     }
     V i = alloca_(i64);
@@ -1139,22 +1526,29 @@ static void gen_stmt(Stmt *s) {
             gen(s->a, NULL);
             break;
         case S_BLOCK: gen_block(s); break;
+        case S_MATCH: gen_match(s->a, s->arms, s->nlist, NULL, s->list, NULL, s->pos); break;
     }
 }
 
 // ---------- purity: divide halves may run at the same time ----------
 static Pos bad_pos; static const char *bad_why;
 static bool pure_func(Func *f);
+static NameList *pure_locals;
+static bool changes_local(Expr *e, NameList *l);
+static const char *impure_fns[] = {"print", "input", "random", "read_file", "write_file", "append_file", "plot", NULL};
 static bool impure(Pos p, const char *why) { bad_pos = p; bad_why = why; return false; }
 static bool pure_expr(Expr *e) {
     if (!e) return true;
     if (e->kind == E_CALL) {
-        if (e->a->kind == E_FIELD) {
-            if (e->a->a->kind == E_ID && is_game(e->a->a->s)) return impure(e->pos, "uses the game window");
+        bool method = e->a->kind == E_FIELD;
+        if (method && e->a->a->kind == E_ID && is_game(e->a->a->s) && !in_list(pure_locals, e->a->a->s)) return impure(e->pos, "uses the game window or sound");
+        if (method && (!strcmp(e->a->s, "push") || !strcmp(e->a->s, "pop") || !strcmp(e->a->s, "remove"))) {
+            if (!changes_local(e->a->a, pure_locals)) return impure(e->pos, "changes a shared variable");
         } else {
             const char *n = e->a->s;
             Func *f = find_func(n);
-            if (f ? !pure_func(f) : (!strcmp(n, "print") || !strcmp(n, "input") || !strcmp(n, "random"))) return f ? false : impure(e->pos, fmt_str("uses %s", n));
+            if (f && !pure_func(f)) return false;
+            for (int i = 0; !f && impure_fns[i]; i++) if (!strcmp(n, impure_fns[i])) return impure(e->pos, fmt_str("uses %s", n));
             for (int i = 0; i < e->n; i++) if (e->args[i]->kind == E_ID && (f = find_func(e->args[i]->s)) && !pure_func(f)) return false;
         }
     }
@@ -1173,7 +1567,6 @@ static bool pure_stmt(Stmt *s, NameList *l) {
     if (!s) return true;
     if (s->kind == S_BOND || s->kind == S_REWIND || s->remember) return impure(s->pos, "uses bonds or memory");
     if (s->kind == S_SET && !changes_local(s->a, l)) return impure(s->pos, "changes a shared variable");
-    if (s->kind == S_EXPR && s->a->kind == E_CALL && s->a->a->kind == E_FIELD && !changes_local(s->a->a->a, l)) return impure(s->pos, "changes a shared variable");
     if (!pure_expr(s->a) || !pure_expr(s->b) || !pure_stmt(s->body, l) || !pure_stmt(s->other, l)) return false;
     for (int i = 0; i < s->nlist; i++) if (!pure_stmt(s->list[i], l)) return false;
     return true;
@@ -1186,7 +1579,10 @@ static bool pure_func(Func *f) {
     Stmt *b[] = {f->body, f->none, f->one, f->two};
     bool ok = pure_expr(f->expr);
     for (int i = 0; i < 4; i++) local_names(b[i], &l);
+    NameList *outer = pure_locals;
+    pure_locals = l;
     for (int i = 0; i < 4 && ok; i++) ok = pure_stmt(b[i], l);
+    pure_locals = outer;
     f->pure = ok ? 2 : 3;
     return ok;
 }
@@ -1294,6 +1690,43 @@ static void gen_divide(Func *f) {
     leave(old);
 }
 
+// ---------- structs and enums ----------
+static void check_default(TypeDef *d, TypeDef *start, int depth) {   // a default value must be finite
+    if (depth && d == start) error_at(start->pos, "%s contains itself directly, so it could never end; put it in a list, or use an enum whose first variant doesn't contain it", start->name);
+    if (depth > 100) return;
+    for (int i = 0; i < d->v[0].n; i++) { Type *t = resolve(d->v[0].types[i], false); if (t->k == K_STRUCT) check_default(t->def, start, depth + 1); }
+}
+static void setup_defs(void) {
+    static const char *taken[] = {"num", "real", "complex", "bool", "text", "vec2", "vec", "mat", NULL};
+    int id = 0;
+    for (TypeDef *d = prog->types; d; d = d->next) {
+        for (int i = 0; taken[i]; i++) if (!strcmp(d->name, taken[i])) error_at(d->pos, "%s is already a DeniC type", d->name);
+        Type *t = xalloc(sizeof *t);
+        *t = (Type){.k = K_STRUCT, .name = d->name, .desc = fmt_str("s%d", id++), .ll = ptr, .def = d};
+        d->cg = t;
+    }
+    for (TypeDef *d = prog->types; d; d = d->next) for (int i = 0; i < d->n; i++) {
+        VariantDef *v = &d->v[i];
+        Func *f = find_func(v->name);
+        if (f) error_at(f->pos, "%s is already the name of a struct or variant", v->name);
+        for (TypeDef *o = prog->types; o; o = o->next) for (int k = 0; k < o->n; k++)
+            if (&o->v[k] != v && !strcmp(o->v[k].name, v->name)) error_at(v->pos.line > o->v[k].pos.line ? v->pos : o->v[k].pos, "%s is already the name of a struct or variant", v->name);
+        for (int k = 0; k < v->n; k++) resolve(v->types[k], false);
+    }
+    for (TypeDef *d = prog->types; d; d = d->next) check_default(d, d, 0);
+}
+static void register_types(void) {   // tell the runtime how values look, before anything else runs
+    BB cur = LLVMGetInsertBlock(B);
+    LLVMPositionBuilderAtEnd(B, LLVMGetEntryBasicBlock(cx.fn));
+    int id = 0;
+    for (TypeDef *d = prog->types; d; d = d->next, id++) for (int i = 0; i < d->n; i++) {
+        VariantDef *v = &d->v[i];
+        RT("dn_type_add", ci32(id), cstr(v->name), LLVMConstNull(ptr), LLVMConstNull(ptr));
+        for (int k = 0; k < v->n; k++) RT("dn_type_add", ci32(id), cstr(v->name), cstr(v->fields[k]), cstr(resolve(v->types[k], false)->desc));
+    }
+    LLVMPositionBuilderAtEnd(B, cur);
+}
+
 // ---------- driver ----------
 static void setup_types(void) {
     i1 = LLVMInt1TypeInContext(C); i8 = LLVMInt8TypeInContext(C); i32 = LLVMInt32TypeInContext(C); i64 = LLVMInt64TypeInContext(C);
@@ -1303,7 +1736,7 @@ static void setup_types(void) {
     tlist = LLVMStructTypeInContext(C, (LT[]){i64, i64, ptr}, 3, false);
     tcell = LLVMArrayType2(i64, 16);
     NONE.ll = tvoid; NUM.ll = tnum; REAL.ll = f64; BOOL.ll = i1; TEXT.ll = ptr; VEC2.ll = tvec2; MAT.ll = ptr; EMPTY.ll = ptr;
-    CINT.ll = i32; CFLOAT.ll = LLVMFloatTypeInContext(C);
+    COMPLEX.ll = tvec2; CINT.ll = i32; CFLOAT.ll = LLVMFloatTypeInContext(C);
 }
 static void check_llvm(LLVMBool bad, char *msg, const char *what) { if (bad) { fprintf(stderr, "denic: %s: %s\n", what, msg); exit(1); } }
 
@@ -1316,6 +1749,8 @@ LinkInfo codegen(Program *p, const char *runtime_bc, const char *obj, const char
     B = LLVMCreateBuilderInContext(C);
     setup_types();
     dn_line = LLVMGetNamedGlobal(M, "dn_line");
+    prog = p;
+    setup_defs();
 
     for (Func *f = p->funcs; f; f = f->next) {
         if (f->kind == F_MATH) continue;
@@ -1330,6 +1765,7 @@ LinkInfo codegen(Program *p, const char *runtime_bc, const char *obj, const char
     V top = LLVMGetNamedFunction(M, "denic_main");
     Ctx old = enter(top, &NONE);
     cx.top = cx.lines = true; cx.block = 0;
+    register_types();
     find_bonded(p->top, &cx.bonded);
     for (int i = 0; i < p->top->nlist; i++) gen_stmt(p->top->list[i]);
     Func *m = find_func("main");

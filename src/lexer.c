@@ -3,7 +3,8 @@
 #include <string.h>
 
 static const char *keywords[] = {"var", "let", "bond", "keeping", "remember", "rewind", "by", "if", "then", "else", "while",
-    "for", "in", "repeat", "until", "return", "break", "continue", "fn", "divide", "extern", "true", "false", "and", "or", "not", NULL};
+    "for", "in", "repeat", "until", "return", "break", "continue", "fn", "divide", "extern", "true", "false", "and", "or", "not",
+    "struct", "enum", "match", "use", NULL};
 static const char *operators[] = {"..<", "..", "->", "=>", "==", "!=", "<=", ">=", "+=", "-=", "*=", "/=",
     "+", "-", "*", "/", "%", "^", "<", ">", "=", "(", ")", "[", "]", "{", "}", ",", ":", ".", "!", NULL};
 
@@ -20,7 +21,7 @@ Token *lex(const char *text, Pos start, int *count) {
     Token *t = xalloc(sizeof(Token) * (size_t)cap);
     const char *p = text, *line = text - (start.col - 1);
     int ln = start.line;
-#define POS ((Pos){ln, (int)(p - line) + 1})
+#define POS ((Pos){ln, (int)(p - line) + 1, start.file})
 #define ADD(k, str, ps) do { \
         if (n + 2 >= cap) { Token *u = xalloc(sizeof(Token) * (size_t)cap * 2); memcpy(u, t, sizeof(Token) * (size_t)n); t = u; cap *= 2; } \
         t[n++] = (Token){k, ps, str, tight, 0}; } while (0)

@@ -61,6 +61,8 @@ Expr *simplify(Expr *e) {
             if ((cx && !x) || (cy && !y)) return N(0);
             if (cx && x == 1) return e->b;
             if (cy && y == 1) return e->a;
+            if (cy && !cx) return simplify(MUL(e->b, e->a));   // numbers first
+            if (cx && e->a->kind == E_NUM && e->b->kind == E_BIN && e->b->op == OP_MUL && small_int(e->b->a, &y) && labs(x) < 10000 && labs(y) < 10000) return MUL(N(x * y), e->b->b);
             break;
         case OP_DIV: if (cx && !x) return N(0); if (cy && y == 1) return e->a; break;
         case OP_POW: if (cy && y == 1) return e->a; if (cy && y == 0) return N(1); break;
@@ -78,6 +80,7 @@ int count_var(Expr *e, const char *v) {
 }
 static Expr *substitute(Expr *e, char **names, Expr **with, int n) {
     if (!e) return e;
+    if (e->kind == E_MATCH || e->kind == E_LAMBDA) error_at(e->pos, "I can't differentiate through this");
     if (e->kind == E_ID) { for (int i = 0; i < n; i++) if (!strcmp(e->s, names[i])) return with[i]; return e; }
     Expr *r = mk(e->kind, e->pos);
     *r = *e;
@@ -197,4 +200,44 @@ Expr *invert(Expr *lhs, Expr *rhs, const char *v) {
         return NULL;
     }
     return o;
+}
+
+// ---------- readable formulas ----------
+static int level(Expr *e) {
+    if (e->kind == E_NEG) return 2;
+    if (e->kind == E_IF || e->kind == E_LAMBDA || e->kind == E_CHAIN || e->kind == E_NOT || e->kind == E_RANGE) return 0;
+    if (e->kind != E_BIN) return 5;
+    switch (e->op) { case OP_ADD: case OP_SUB: return 1; case OP_MUL: case OP_DIV: case OP_MOD: return 2; case OP_POW: return 4; default: return 0; }
+}
+static char *at_level(Expr *e, int min) { char *s = formula(e); return level(e) < min ? fmt_str("(%s)", s) : s; }
+char *formula(Expr *e) {
+    static const char *ops[] = {"<", "<=", ">", ">=", "==", "!=", "and", "or"};
+    switch (e->kind) {
+        case E_NUM: return e->s;
+        case E_BOOL: return e->op ? "true" : "false";
+        case E_TEXT: return fmt_str("\"%s\"", e->s);
+        case E_ID: return e->s;
+        case E_NEG: return fmt_str("-%s", at_level(e->a, 2));
+        case E_NOT: return fmt_str("not %s", at_level(e->a, 1));
+        case E_FACT: return fmt_str("%s!", at_level(e->a, 5));
+        case E_IF: return fmt_str("if %s then %s else %s", formula(e->a), formula(e->b), formula(e->c));
+        case E_FIELD: return fmt_str("%s.%s", at_level(e->a, 5), e->s);
+        case E_INDEX: return e->c ? fmt_str("%s[%s, %s]", at_level(e->a, 5), formula(e->b), formula(e->c)) : fmt_str("%s[%s]", at_level(e->a, 5), formula(e->b));
+        case E_CALL: case E_LIST: {
+            char *s = e->kind == E_CALL ? fmt_str("%s%.*s(", formula(e->a), e->a->primes, "''''''''''''''''") : "[";
+            for (int i = 0; i < e->n; i++) s = fmt_str("%s%s%s", s, i ? ", " : "", formula(e->args[i]));
+            return fmt_str("%s%s", s, e->kind == E_CALL ? ")" : "]");
+        }
+        case E_BIN: {
+            int l = level(e);
+            if (e->op == OP_POW) return fmt_str("%s^%s", at_level(e->a, 5), at_level(e->b, 5));
+            if (e->op == OP_MUL && e->a->kind == E_NUM && (e->b->kind == E_ID || e->b->kind == E_CALL || (e->b->kind == E_BIN && e->b->op == OP_POW && (e->b->a->kind == E_ID || e->b->a->kind == E_CALL))))
+                return fmt_str("%s%s", e->a->s, formula(e->b));   // 3x^2
+            // a number written against a name binds tighter than /, so keep the reading unambiguous
+            if (e->op == OP_DIV) return fmt_str("%s / %s", at_level(e->a, 2), at_level(e->b, 3));
+            char op[2] = {(char)e->op, 0};
+            return fmt_str("%s %s %s", at_level(e->a, l), e->op >= 256 ? ops[e->op - 256] : op, at_level(e->b, e->op == OP_SUB || e->op == OP_MOD ? l + 1 : l));
+        }
+        default: error_at(e->pos, "this can't be shown as a formula");
+    }
 }

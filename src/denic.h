@@ -5,8 +5,10 @@
 #include <stddef.h>
 
 // ---------- source and errors ----------
-typedef struct { int line, col; } Pos;
-extern const char *src_name, *src_text;
+typedef struct { int line, col, file; } Pos;
+typedef struct { const char *name, *text, *real; } Source;
+extern Source sources[];
+int load_source(const char *path, int from, Pos p);   // -1 if it is already loaded
 _Noreturn void error_at(Pos p, const char *fmt, ...);
 void *xalloc(size_t n);
 char *fmt_str(const char *fmt, ...);
@@ -27,11 +29,13 @@ Token *lex(const char *text, Pos start, int *count);
 // ---------- syntax tree ----------
 typedef enum {
     E_NUM, E_TEXT, E_BOOL, E_ID, E_BIN, E_NEG, E_NOT, E_FACT, E_CALL, E_INDEX, E_FIELD,
-    E_LIST, E_IF, E_INTERP, E_RANGE, E_CHAIN
+    E_LIST, E_IF, E_INTERP, E_RANGE, E_CHAIN, E_MAP, E_LAMBDA, E_MATCH
 } ExprKind;
 typedef enum { OP_ADD = '+', OP_SUB = '-', OP_MUL = '*', OP_DIV = '/', OP_MOD = '%', OP_POW = '^',
     OP_LT = 256, OP_LE, OP_GT, OP_GE, OP_EQ, OP_NE, OP_AND, OP_OR } Op;
 typedef struct Expr Expr;
+// One case of a match: a literal, a variant with names for its fields, or else.
+typedef struct { Pos pos; Expr *lit; char *variant; char **binds; int nbinds; bool named; } Arm;
 struct Expr {
     ExprKind kind;
     Pos pos;
@@ -40,9 +44,12 @@ struct Expr {
     Expr *a, *b, *c;
     Expr **args;
     int *ops;              // E_CHAIN: a < b < c
+    char **names;          // E_CALL: names of named arguments (or NULL); E_LAMBDA: parameters
+    int nnames;
+    Arm *arms;             // E_MATCH: args[i] is the value of arms[i]
 };
-typedef struct TypeRef { Pos pos; char *name; struct TypeRef *elem; } TypeRef;
-typedef enum { S_VAR, S_LET, S_BOND, S_SET, S_IF, S_WHILE, S_FOR, S_REPEAT, S_RETURN, S_BREAK, S_CONTINUE, S_REWIND, S_EXPR, S_BLOCK } StmtKind;
+typedef struct TypeRef { Pos pos; char *name; struct TypeRef *elem, *key; } TypeRef;
+typedef enum { S_VAR, S_LET, S_BOND, S_SET, S_IF, S_WHILE, S_FOR, S_REPEAT, S_RETURN, S_BREAK, S_CONTINUE, S_REWIND, S_EXPR, S_BLOCK, S_MATCH } StmtKind;
 typedef struct Stmt Stmt;
 struct Stmt {
     StmtKind kind;
@@ -53,7 +60,8 @@ struct Stmt {
     int op;                           // compound assignment operator, or 0
     Expr *a, *b;
     Stmt *body, *other;
-    Stmt **list; int nlist;           // S_BLOCK
+    Stmt **list; int nlist;           // S_BLOCK; S_MATCH: list[i] is the body of arms[i]
+    Arm *arms;
     char *text;                       // S_BOND: source text
 };
 typedef enum { F_FN, F_MATH, F_DIVIDE, F_EXTERN } FuncKind;
@@ -74,8 +82,10 @@ struct Func {
     void *cg;                         // codegen data
     Func *next;
 };
-typedef struct { Func *funcs; Stmt *top; } Program;
-Program parse(const char *text);
+typedef struct { Pos pos; char *name; char **fields; TypeRef **types; int n; } VariantDef;
+typedef struct TypeDef { Pos pos; char *name; bool is_enum; VariantDef *v; int n; void *cg; struct TypeDef *next; } TypeDef;
+typedef struct { Func *funcs; TypeDef *types; Stmt *top; } Program;
+Program parse(int file);
 Expr *parse_embedded(const char *text, Pos pos);
 
 // ---------- symbolic math (symbolic.c) ----------
@@ -87,6 +97,7 @@ Expr *mk_id(const char *name, Pos p);
 Expr *mk_call(const char *f, Pos p, int n, ...);
 Expr *simplify(Expr *e);
 Expr *differentiate(Expr *e, const char *var);
+char *formula(Expr *e);               // readable text of an expression
 Func *derivative_of(Func *f, int order, Pos p);
 int count_var(Expr *e, const char *var);
 Expr *invert(Expr *lhs, Expr *rhs, const char *var);   // NULL if not possible symbolically

@@ -11,7 +11,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-const char *src_name, *src_text;
+Source sources[256];
+static int nsources;
 jmp_buf *trying;   // set while codegen tries something that may fail
 
 void *xalloc(size_t n) { void *p = calloc(1, n ? n : 1); if (!p) { fputs("denic: out of memory\n", stderr); exit(1); } return p; }
@@ -28,10 +29,10 @@ _Noreturn void error_at(Pos p, const char *fmt, ...) {
     bool color = isatty(2);
     const char *red = color ? "\033[1;31m" : "", *off = color ? "\033[0m" : "";
     va_list ap; va_start(ap, fmt);
-    fprintf(stderr, "%serror%s in %s, line %d: ", red, off, src_name, p.line);
+    fprintf(stderr, "%serror%s in %s, line %d: ", red, off, sources[p.file].name, p.line);
     vfprintf(stderr, fmt, ap);
     fputc('\n', stderr);
-    const char *s = src_text;
+    const char *s = sources[p.file].text;
     for (int l = 1; s && *s && l < p.line; s++) if (*s == '\n') l++;
     if (s && p.line > 0) {
         int len = (int)strcspn(s, "\n");
@@ -51,6 +52,15 @@ static char *read_file(const char *path) {
     s[n] = 0;
     return s;
 }
+int load_source(const char *path, int from, Pos p) {
+    if (from >= 0 && *path != '/') path = fmt_str("%s/%s", dirname(fmt_str("%s", sources[from].name)), path);
+    if (from >= 0 && access(path, R_OK)) error_at(p, "can't open %s: %s", path, strerror(errno));
+    char *real = realpath(path, NULL);
+    for (int i = 0; real && i < nsources; i++) if (!strcmp(sources[i].real, real)) return -1;
+    if (nsources == 256) error_at(p, "too many files");
+    sources[nsources] = (Source){path, read_file(path), real ? real : path};
+    return nsources++;
+}
 static int run(char **argv) {
     pid_t pid = fork();
     if (pid < 0) { perror("denic: fork"); return 1; }
@@ -63,7 +73,7 @@ static char *tmp_dir, *tmp_obj, *tmp_exe;
 static void cleanup(void) { unlink(tmp_obj); unlink(tmp_exe); rmdir(tmp_dir); }
 static void usage(FILE *f) {
     fputs("DeniC, a math language where equations stay alive.\n\n"
-          "  denic run file.denic              compile and run\n"
+          "  denic run file.denic [args]       compile and run\n"
           "  denic build file.denic [-o name]  make an executable\n"
           "  denic ir file.denic               show the LLVM IR\n"
           "  denic --love                      who this is for\n", f);
@@ -78,11 +88,11 @@ int main(int argc, char **argv) {
     if (argc < 3) { usage(stderr); return 2; }
     bool do_run = !strcmp(argv[1], "run"), do_ir = !strcmp(argv[1], "ir");
     if (!do_run && !do_ir && strcmp(argv[1], "build")) { usage(stderr); return 2; }
-    src_name = argv[2];
     const char *out = NULL;
-    if (argc == 5 && !strcmp(argv[3], "-o") && !do_run && !do_ir) out = argv[4];
+    if (do_run) ;   // everything after the file name goes to the program
+    else if (argc == 5 && !strcmp(argv[3], "-o") && !do_ir) out = argv[4];
     else if (argc != 3) { usage(stderr); return 2; }
-    src_text = read_file(src_name);
+    int file = load_source(argv[2], -1, (Pos){0});
 
     char exe[PATH_MAX];
     ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
@@ -91,10 +101,10 @@ int main(int argc, char **argv) {
     const char *home = dirname(exe);
 
     static char dir[] = "/tmp/denic-XXXXXX";
-    Program p = parse(src_text);
+    Program p = parse(file);
     if (do_ir) { codegen(&p, fmt_str("%s/runtime.bc", home), NULL, "/dev/stdout"); return 0; }
     if (!out) {
-        char *base = basename(fmt_str("%s", src_name)), *dot = strrchr(base, '.');
+        char *base = basename(fmt_str("%s", argv[2])), *dot = strrchr(base, '.');
         if (dot && dot != base) *dot = 0; else base = fmt_str("%s.out", base);
         out = base;
     }
@@ -110,5 +120,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < li.nlibs; i++) a[k++] = fmt_str("-l%s", li.libs[i]);
     a[k++] = "-lm"; a[k++] = "-lpthread"; a[k] = NULL;
     if (run(a)) { fputs("denic: linking failed\n", stderr); return 1; }
-    return do_run ? run((char *[]){tmp_exe, NULL}) : 0;
+    if (!do_run) return 0;
+    argv[2] = tmp_exe;
+    return run(argv + 2);
 }

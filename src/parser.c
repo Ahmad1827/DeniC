@@ -4,9 +4,11 @@
 #include <string.h>
 
 static Token *t;   // current token
-static const char *text_start;
 static Func *funcs, **funcs_end;
+static TypeDef *types;
+static Stmt *top;
 static int nesting;
+static bool in_case;   // inside a one-statement match case, which may end with a comma
 
 static bool is(const char *s) { return (t->kind == T_OP || t->kind == T_KW) && !strcmp(t->s, s); }
 static bool accept(const char *s) { if (is(s)) { t++; return true; } return false; }
@@ -19,6 +21,7 @@ static char *ident(const char *what) {
 static void skip_nl(void) { while (t->kind == T_NL) t++; }
 static void end_stmt(void) {
     if (t->kind == T_NL) t++;
+    else if (in_case && is(",")) return;
     else if (!is("}") && t->kind != T_EOF) error_at(t->pos, "I didn't expect '%s' here", t->s);
 }
 #define PUSH(arr, n, v) do { \
@@ -27,6 +30,8 @@ static void end_stmt(void) {
 
 static Expr *expr(void);
 static Expr *unary(void);
+static Stmt *stmt(void);
+static Stmt *block(void);
 
 static Expr *text_expr(Token *tok) {
     // "a {x} b" becomes an E_INTERP of pieces
@@ -46,7 +51,7 @@ static Expr *text_expr(Token *tok) {
                 else if (!str && *p == '{') d++;
                 else if (!str && *p == '}' && !--d) break;
             }
-            Pos pos = {tok->pos.line, tok->pos.col + 1 + (int)(s - tok->s)};
+            Pos pos = {tok->pos.line, tok->pos.col + 1 + (int)(s - tok->s), tok->pos.file};
             if (!*p) error_at(pos, "this { is never closed; write \\{ for a plain brace");
             FLUSH();
             char *in = xalloc((size_t)(p - s) + 1); memcpy(in, s, (size_t)(p - s));
@@ -59,11 +64,61 @@ static Expr *text_expr(Token *tok) {
     if (e->n == 1 && e->args[0]->kind == E_TEXT) return e->args[0];
     return e;
 }
+static Arm pattern(void) {
+    Arm a = {.pos = t->pos};
+    if (accept("else")) return a;
+    a.named = true;
+    if (t->kind == T_ID) {
+        a.variant = (t++)->s;
+        if (accept("(")) {
+            while (!is(")")) { char *b = ident("a name for this field"); PUSH(a.binds, a.nbinds, b); if (!accept(",")) break; }
+            expect(")");
+        }
+    } else a.lit = unary();
+    return a;
+}
+static Expr *match_expr(void) {
+    Expr *e = mk(E_MATCH, t->pos);
+    int na = 0;
+    expect("match"); e->a = expr(); skip_nl(); expect("{");
+    for (skip_nl(); !is("}"); skip_nl()) {
+        Arm a = pattern();
+        expect("=>"); skip_nl();
+        Expr *v = expr();
+        PUSH(e->arms, na, a); PUSH(e->args, e->n, v);
+        if (!accept(",") && t->kind != T_NL && !is("}")) error_at(t->pos, "I didn't expect '%s' here", t->s);
+    }
+    t++;
+    return e;
+}
+static bool lambda_ahead(void) {   // x => ...   or   (a, b) => ...
+    Token *k = t;
+    if (k->kind == T_ID) return k[1].kind == T_OP && !strcmp(k[1].s, "=>");
+    if (!is("(")) return false;
+    for (k++; k->kind == T_ID; k++) if (k[1].kind == T_OP && !strcmp(k[1].s, ",")) k++; else { k++; break; }
+    return k->kind == T_OP && !strcmp(k->s, ")") && k[1].kind == T_OP && !strcmp(k[1].s, "=>");
+}
 static Expr *primary(void) {
     Token *k = t;
     if (++nesting > 500) error_at(k->pos, "this expression is nested too deeply");
     Expr *e;
-    if (k->kind == T_NUM) { t++; e = mk(E_NUM, k->pos); e->s = k->s; }
+    if (lambda_ahead()) {
+        e = mk(E_LAMBDA, k->pos);
+        if (accept("(")) { while (!is(")")) { char *p = ident("a parameter name"); PUSH(e->names, e->nnames, p); accept(","); } t++; }
+        else { char *p = ident("a parameter name"); PUSH(e->names, e->nnames, p); }
+        expect("=>"); skip_nl();
+        e->a = expr();
+    } else if (is("match")) e = match_expr();
+    else if (accept("{")) {
+        e = mk(E_MAP, k->pos);
+        for (skip_nl(); !is("}"); skip_nl()) {
+            Expr *a = expr(); expect(":"); skip_nl(); Expr *b = expr();
+            PUSH(e->args, e->n, a); PUSH(e->args, e->n, b);
+            skip_nl();
+            if (!accept(",")) break;
+        }
+        skip_nl(); expect("}");
+    } else if (k->kind == T_NUM) { t++; e = mk(E_NUM, k->pos); e->s = k->s; }
     else if (k->kind == T_TEXT) { t++; e = text_expr(k); }
     else if (accept("true") || accept("false")) { e = mk(E_BOOL, k->pos); e->op = k->s[0] == 't'; }
     else if (k->kind == T_ID) { t++; e = mk_id(k->s, k->pos); e->primes = k->primes; }
@@ -88,7 +143,13 @@ static Expr *postfix(void) {
         if (is("(") && t->tight && (e->kind == E_ID || e->kind == E_FIELD)) {
             t++;
             Expr *c = mk(E_CALL, k->pos); c->a = e; c->pos = e->pos;
-            while (!is(")")) { Expr *x = expr(); PUSH(c->args, c->n, x); if (!accept(",")) break; }
+            while (!is(")")) {
+                char *nm = NULL;
+                if (t->kind == T_ID && t[1].kind == T_OP && !strcmp(t[1].s, ":")) { nm = t->s; t += 2; }
+                Expr *x = expr();
+                PUSH(c->names, c->nnames, nm); PUSH(c->args, c->n, x);
+                if (!accept(",")) break;
+            }
             expect(")");
             e = c;
         } else if (is("[") && t->tight) {
@@ -192,13 +253,15 @@ static TypeRef *type(void) {
     TypeRef *r = xalloc(sizeof *r);
     r->pos = t->pos;
     if (accept("[")) { r->elem = type(); expect("]"); }
+    else if (accept("{")) { r->key = type(); expect(":"); r->elem = type(); expect("}"); }
     else r->name = ident("a type");
     return r;
 }
-static Stmt *stmt(void);
 static Stmt *new_stmt(StmtKind k) { Stmt *s = xalloc(sizeof *s); s->kind = k; s->pos = t->pos; return s; }
 static Stmt *block(void) {
     Stmt *b = new_stmt(S_BLOCK);
+    bool old = in_case;
+    in_case = false;
     skip_nl();
     expect("{");
     for (skip_nl(); !is("}"); skip_nl()) {
@@ -207,6 +270,7 @@ static Stmt *block(void) {
         PUSH(b->list, b->nlist, s);
     }
     t++;
+    in_case = old;
     return b;
 }
 static void names(Stmt *s) {
@@ -251,7 +315,7 @@ static Stmt *stmt(void) {
         if (e->kind != E_BIN || e->op != OP_EQ) error_at(p, "a bond is an equation, for example: bond f == c * 9/5 + 32");
         s->a = e->a; s->b = e->b;
         // keep the source text for messages
-        const char *q = src_text; int l = 1;
+        const char *q = sources[p.file].text; int l = 1;
         while (l < first->pos.line) if (*q++ == '\n') l++;
         q += first->pos.col - 1;
         size_t len = strcspn(q, "\n;");
@@ -267,7 +331,24 @@ static Stmt *stmt(void) {
     else if (accept("break")) s->kind = S_BREAK;
     else if (accept("continue")) s->kind = S_CONTINUE;
     else if (accept("rewind")) { s->kind = S_REWIND; names(s); if (accept("by")) s->a = expr(); }
+    else if (is("match")) {
+        s->kind = S_MATCH; t++;
+        int na = 0;
+        s->a = expr(); skip_nl(); expect("{");
+        for (skip_nl(); !is("}"); skip_nl()) {
+            Arm a = pattern();
+            expect("=>"); skip_nl();
+            Stmt *b;
+            if (is("{")) b = block();
+            else { b = new_stmt(S_BLOCK); bool old = in_case; in_case = true; Stmt *x = stmt(); in_case = old; PUSH(b->list, b->nlist, x); }
+            PUSH(s->arms, na, a); PUSH(s->list, s->nlist, b);
+            accept(",");
+        }
+        t++;
+        return s;
+    }
     else if (is("fn") || is("divide") || is("extern")) error_at(t->pos, "functions can't be defined inside other blocks");
+    else if (is("struct") || is("enum") || is("use")) error_at(t->pos, "'%s' only works outside of other blocks", t->s);
     else {
         s->a = expr();
         static const char *ops[] = {"=", "+=", "-=", "*=", "/="};
@@ -321,14 +402,62 @@ Func *find_func(const char *name) {
     for (Func *f = funcs; f; f = f->next) if (!strcmp(f->name, name)) return f;
     return NULL;
 }
-Program parse(const char *text) {
-    int n;
-    text_start = text;
+static void variant(TypeDef *d, char *name, Pos p, const char *close) {
+    VariantDef v = {.pos = p, .name = name};
+    int nt = 0;
+    for (skip_nl(); !is(close); skip_nl()) {
+        Pos q = t->pos;
+        char *f = ident("a field name");
+        for (int i = 0; i < v.n; i++) if (!strcmp(v.fields[i], f)) error_at(q, "two fields are both called %s", f);
+        expect(":");
+        TypeRef *r = type();
+        PUSH(v.fields, v.n, f); PUSH(v.types, nt, r);
+        if (!accept(",") && t->kind != T_NL && !is(close)) error_at(t->pos, "I didn't expect '%s' here", t->s);
+    }
+    t++;
+    PUSH(d->v, d->n, v);
+}
+static void type_def(bool is_enum, Pos p) {
+    TypeDef *d = xalloc(sizeof *d);
+    *d = (TypeDef){.pos = p, .is_enum = is_enum, .next = types};
+    d->name = ident("a type name");
+    for (TypeDef *o = types; o; o = o->next) if (!strcmp(o->name, d->name)) error_at(p, "%s is already defined on line %d", d->name, o->pos.line);
+    types = d;
+    skip_nl(); expect("{");
+    if (!is_enum) { variant(d, d->name, p, "}"); return; }
+    for (skip_nl(); !is("}"); skip_nl()) {
+        Pos q = t->pos;
+        char *n = ident("a variant name");
+        if (accept("(")) variant(d, n, q, ")");
+        else { VariantDef v = {.pos = q, .name = n}; PUSH(d->v, d->n, v); }
+        accept(",");
+    }
+    t++;
+    if (!d->n) error_at(p, "enum %s needs at least one variant", d->name);
+}
+static void parse_file(int file);
+Program parse(int file) {
     funcs = NULL; funcs_end = &funcs;
-    t = lex(text, (Pos){1, 1}, &n);
-    Stmt *top = new_stmt(S_BLOCK);
+    types = NULL;
+    top = xalloc(sizeof *top); top->kind = S_BLOCK;
+    parse_file(file);
+    return (Program){funcs, types, top};
+}
+static void parse_file(int file) {
+    int n;
+    Token *outer = t;
+    t = lex(sources[file].text, (Pos){1, 1, file}, &n);
     for (skip_nl(); t->kind != T_EOF; skip_nl()) {
         Pos p = t->pos;
+        if (accept("use")) {
+            if (t->kind != T_TEXT) error_at(t->pos, "expected a file name, for example: use \"shapes.denic\"");
+            int f = load_source((t++)->s, file, p);
+            end_stmt();
+            if (f >= 0) parse_file(f);
+        } else if (is("struct") || is("enum")) {
+            bool en = is("enum"); t++;
+            type_def(en, p);
+        } else
         if (accept("fn")) {
             Func *f = new_func(F_FN, p); f->name = ident("a function name"); check_dup(f);
             params(f, true);
@@ -369,5 +498,5 @@ Program parse(const char *text) {
             end_stmt();
         } else { Stmt *s = stmt(); PUSH(top->list, top->nlist, s); }
     }
-    return (Program){funcs, top};
+    t = outer;
 }

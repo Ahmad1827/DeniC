@@ -12,9 +12,23 @@
 #include <unistd.h>
 
 int dn_line;   // the line being executed, updated by risky operations
+// Wishes, solvers and `imagine ... else` may try things that fail; dn_fail then jumps back to them.
+typedef struct Trap { jmp_buf j; struct Trap *outer; } Trap;
+static _Thread_local Trap *trap;
+static _Thread_local char *trap_message;   // kept only while two halves of a divide are joined
+#define TRAPPED(t) ((t).outer = trap, trap = &(t), setjmp((t).j))
 _Noreturn void dn_fail(const char *fmt, ...) {
-    fflush(stdout);
     va_list ap;
+    if (trap) {
+        Trap *t = trap;
+        trap = t->outer;
+        static _Thread_local char msg[1000];
+        va_start(ap, fmt);
+        vsnprintf(msg, sizeof msg, fmt, ap);
+        trap_message = msg;
+        longjmp(t->j, 1);
+    }
+    fflush(stdout);
     va_start(ap, fmt);
     if (dn_line) fprintf(stderr, "DeniC stopped at line %d: ", dn_line);
     else fprintf(stderr, "DeniC stopped: ");
@@ -119,15 +133,25 @@ int dn_par_depth(void) {
     }
     return d;
 }
-typedef struct { void (*f)(void *); void *arg; } Job;
-static void *run_job(void *p) { Job *j = p; j->f(j->arg); return NULL; }
+typedef struct { void (*f)(void *); void *arg; bool guarded; char *failed; } Job;
+static void *run_job(void *p) {
+    Job *j = p;
+    Trap t;
+    if (j->guarded && TRAPPED(t)) { j->failed = strdup(trap_message); return NULL; }
+    j->f(j->arg);
+    if (j->guarded) trap = t.outer;
+    return NULL;
+}
 void dn_parallel(void (*f)(void *), void *a, void *b) {
     pthread_t t;
-    Job j = {f, a};
+    Job j = {f, a, trap != NULL, NULL}, k = {f, b, trap != NULL, NULL};   // a failure must wait for the other half
     parallel++;
-    if (pthread_create(&t, NULL, run_job, &j)) { f(a); f(b); }
-    else { f(b); pthread_join(t, NULL); }
+    bool alone = pthread_create(&t, NULL, run_job, &j);
+    if (alone) run_job(&j);
+    run_job(&k);
+    if (!alone) pthread_join(t, NULL);
     parallel--;
+    if (j.failed || k.failed) dn_fail("%s", j.failed ? j.failed : k.failed);
 }
 
 // ---------- lists ----------

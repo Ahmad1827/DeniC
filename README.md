@@ -51,6 +51,8 @@ build/denic build program.denic -o program    # a standalone executable
 
 The full language is described in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 
+For colors in Visual Studio Code, see [editor/vscode](editor/vscode/README.md).
+
 ## How it works
 
 | File | Job |

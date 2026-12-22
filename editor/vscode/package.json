@@ -1,0 +1,46 @@
+{
+  "name": "denic",
+  "displayName": "DeniC",
+  "description": "Colors, comments and snippets for DeniC, a math language where equations stay alive.",
+  "version": "0.1.0",
+  "publisher": "denic",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Ahmad1827/DeniC.git"
+  },
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Snippets"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "denic",
+        "aliases": [
+          "DeniC"
+        ],
+        "extensions": [
+          ".denic"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "denic",
+        "scopeName": "source.denic",
+        "path": "./syntaxes/denic.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "denic",
+        "path": "./snippets.json"
+      }
+    ]
+  }
+}

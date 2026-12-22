@@ -1,0 +1,45 @@
+// What makes DeniC different. Run it with: build/denic run examples/alive.denic
+
+// 1. Bonds are solved together.
+var apples, pears: num
+bond 2apples + 3pears == 13
+bond apples + pears == 5
+print("apples", apples, "pears", pears)
+
+// 2. Bonds live inside types.
+struct Circle {
+    r, area: real
+    bond area == pi * r^2
+}
+var c = Circle(r: 2)
+c.area = 100
+print("a circle of area 100 has radius", c.r)
+
+// 3. Limits always hold. Wishes hold when they can.
+var mouse = 0
+var x: num
+bond 0 <= x <= 800
+wish x == mouse
+mouse = 1000
+print("x is", x)
+
+// 4. Ask why.
+why x
+
+// 5. Time flows.
+remember var height: real = 100
+var speed: real = 0
+bond height' == speed
+bond speed' == -9.8
+repeat { flow 0.1 } until height < 50
+print("after", height.changes / 10, "s the stone is at", height)
+rewind height by 5
+print("half a second earlier:", height, "falling at", speed)
+
+// 6. Imagine a future, then come back.
+imagine {
+    flow 2
+    print("in two seconds:", height)
+}
+print("but now:", height)
+imagine { c.area = -1 } else { print("no circle has a negative area") }

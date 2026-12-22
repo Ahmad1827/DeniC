@@ -1,0 +1,10 @@
+apples 2 pears 3
+a circle of area 100 has radius 5.64189583548
+x is 800
+x = 800, from the wish x == mouse (line 22), but stopped by the limit 0 <= x <= 800 (line 21)
+  mouse = 1000, set on line 23
+after 16/5 s the stone is at 49.824
+half a second earlier: 64.279 falling at -26.46
+in two seconds: -8.241
+but now: 64.279
+no circle has a negative area

@@ -51,7 +51,7 @@ struct Expr {
 typedef struct TypeRef { Pos pos; char *name; struct TypeRef *elem, *key; } TypeRef;
 typedef enum { S_VAR, S_LET, S_BOND, S_SET, S_IF, S_WHILE, S_FOR, S_REPEAT, S_RETURN, S_BREAK, S_CONTINUE, S_REWIND, S_EXPR, S_BLOCK, S_MATCH } StmtKind;
 typedef struct Stmt Stmt;
-typedef enum { BOND_EQUAL } BondKind;   // runtime/bond.c uses the same numbers
+typedef enum { BOND_EQUAL, BOND_LIMIT } BondKind;   // runtime/bond.c uses the same numbers
 struct Stmt {
     StmtKind kind;
     Pos pos;
@@ -63,7 +63,7 @@ struct Stmt {
     Stmt *body, *other;
     Stmt **list; int nlist;           // S_BLOCK; S_MATCH: list[i] is the body of arms[i]
     Arm *arms;
-    char *text;                       // S_BOND: source text
+    char *text;                       // S_BOND: source text; `other` is the next part of 0 <= x <= 9
 };
 typedef enum { F_FN, F_MATH, F_DIVIDE, F_EXTERN } FuncKind;
 typedef struct Func Func;

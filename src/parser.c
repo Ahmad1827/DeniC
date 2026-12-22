@@ -296,17 +296,30 @@ static char *source_from(Token *first) {   // the rest of the line, for messages
     while (len && (q[len - 1] == ' ' || q[len - 1] == '\r' || q[len - 1] == '\t')) len--;
     return fmt_str("%.*s", (int)len, q);
 }
+static Stmt *bond_part(Pos p, BondKind k, Expr *a, Expr *b, char *text) {
+    Stmt *s = new_stmt(S_BOND);
+    s->pos = p; s->op = (int)k; s->a = a; s->b = b; s->text = text;
+    return s;
+}
 static Stmt *bond(void) {
     Pos start = t[-1].pos, p = t->pos;
     Token *first = t;
     Expr *e = expr();
     char *text = source_from(first);
     if (e->kind == E_BIN && e->op == OP_EQ) {
-        Stmt *s = new_stmt(S_BOND);
-        s->pos = start; s->op = BOND_EQUAL; s->a = e->a; s->b = e->b; s->text = text;
-        return s;
+        return bond_part(start, BOND_EQUAL, e->a, e->b, text);
     }
-    error_at(p, "a bond is an equation, for example: bond f == c * 9/5 + 32");
+    Stmt *head = NULL, **end = &head;
+    int n = e->kind == E_CHAIN ? e->n - 1 : e->kind == E_BIN && e->op >= OP_LT && e->op <= OP_GE ? 1 : 0;
+    if (!n) error_at(p, "a bond is an equation or a limit, for example: bond f == c * 9/5 + 32, or bond 0 <= x <= 10");
+    for (int i = 0; i < n; i++) {
+        int op = e->kind == E_CHAIN ? e->ops[i] : e->op;
+        Expr *a = e->kind == E_CHAIN ? e->args[i] : e->a, *b = e->kind == E_CHAIN ? e->args[i + 1] : e->b;
+        if (op != OP_LE && op != OP_GE) error_at(p, "a limit uses <= or >=, so that there is a last value still allowed");
+        *end = bond_part(start, BOND_LIMIT, op == OP_LE ? a : b, op == OP_LE ? b : a, text);
+        end = &(*end)->other;
+    }
+    return head;
 }
 static Stmt *stmt(void) {
     Stmt *s = new_stmt(S_EXPR);

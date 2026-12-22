@@ -133,6 +133,10 @@ print(x, y)                 // 6 4
 
 Linear systems of `num` are solved exactly. Others use Newton's method; `num` answers are then checked exactly, so declare the variables as `real` if the solution isn't a fraction. Variables the bonds don't decide have no value yet.
 
+### Limits
+
+`bond 0 <= x <= 800` always holds. A change that would break it goes only as far as the limit allows, and this works through other bonds too: with `bond V == I * R` and `bond V <= 10`, setting `I = 100` stops at the `I` where `V` is 10. Limits use `<=` and `>=`, between numbers.
+
 ## Memory
 
 ```

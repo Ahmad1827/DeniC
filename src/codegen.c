@@ -1327,6 +1327,7 @@ static V solver(Stmt *s, Sym **v, int n, int k, int method) {
 }
 // Compiles the parts of a bond. v: its variables; out: the arguments of dn_bond after the variables.
 static void compile_bond(Stmt *s, Sym **v, int n, V out[9]) {
+    bool limit = s->op == BOND_LIMIT;
     int lhs = -1;
     if (s->a->kind == E_ID) for (int i = 0; i < n; i++) if (!strcmp(s->a->s, v[i]->name)) lhs = i;
     V resid = LLVMConstNull(ptr);
@@ -1338,9 +1339,12 @@ static void compile_bond(Stmt *s, Sym **v, int n, V out[9]) {
     bind(v, n, LLVMGetParam(check, 0), -1, NULL);
     Val a = value(s->a, NULL), b = value(s->b, NULL);
     bool scalar = is_scalar(a.t) && is_scalar(b.t), exact = a.t->k == K_NUM && b.t->k == K_NUM;
-    LLVMBuildRet(B, close_to(a, b, s->pos));
+    if (limit && !scalar) error_at(s->pos, "a limit works between numbers, not %s and %s", a.t->name, b.t->name);
+    V ok = close_to(a, b, s->pos);
+    if (limit) ok = LLVMBuildOr(B, ok, compare(OP_LE, a, b, s->pos), "");
+    LLVMBuildRet(B, ok);
     leave(old);
-    if (scalar) {
+    if (s->op == BOND_EQUAL && scalar) {
         kind = exact ? 'n' : 'r';
         resid = LLVMAddFunction(M, "residual", LLVMFunctionType(tvoid, (LT[]){ptr, ptr}, 2, false));
         old = enter(resid, &NONE);
@@ -1490,7 +1494,7 @@ static void gen_stmt(Stmt *s) {
             declare(s->names[0], t, Y_MEM, mem, true, s->npos[0]);
             break;
         }
-        case S_BOND: gen_bond(s); break;
+        case S_BOND: for (; s; s = s->other) gen_bond(s); break;
         case S_SET: gen_set(s); break;
         case S_IF: {
             V c = as(s->a, &BOOL);

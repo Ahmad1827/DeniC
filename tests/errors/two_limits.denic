@@ -1,0 +1,4 @@
+var x = 5
+bond x >= 10
+print(x)
+bond x <= 3

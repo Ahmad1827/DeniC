@@ -1,0 +1,3 @@
+struct P { x: num }
+let p = P(1)
+print(p.z)

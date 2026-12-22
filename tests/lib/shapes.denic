@@ -1,0 +1,9 @@
+use "helpers.denic"
+enum Shape { Dot, Circle(r: real), Rect(w: real, h: real) }
+fn area(s: Shape) -> real {
+    return match s {
+        Dot => 0
+        Circle(r) => pi * sq(r)
+        Rect(w, h) => w * h
+    }
+}

@@ -1,0 +1,6 @@
+var g = [1]
+divide f(a: [num]) -> num {
+ one x => { g.push(x)
+ return x }
+ two l, r => l + r
+}

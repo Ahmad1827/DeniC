@@ -1,0 +1,2 @@
+struct P { x: num, y: num }
+print(P(1))

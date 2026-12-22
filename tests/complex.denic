@@ -1,0 +1,19 @@
+let z = 3 + 4i
+print(z, abs(z), conj(z), z * z, z / (1 - 2i), re(z), im(z), i^2, -i, 2 - i)
+print(exp(i * pi) + 1 == 0 or abs(exp(i * pi) + 1) < 1e-15, sqrt(-4 + 0i), z^3, z == 3 + 4i, 1/z)
+var w: complex = 5
+w += 2i
+print(w, [z, 1, i])
+print(roots([1, 0, -4]), roots([1, 0, 1]), roots([1, -6, 11, -6]))
+print(roots([1, 2, 5]))
+let x = [1, 2, 3, 4, 5, 6]
+let y = fft(x)
+print(y[0], re(y[1]), im(y[1]), abs(ifft(y)[4] - 5) < 1e-12)
+let big = fft((0..<1024).map(n => cos(2pi * 50 * n / 1024)))
+print(round(abs(big[50])), abs(big[51]) < 1e-9)
+var a, b: complex
+bond b == a * i + 1
+a = 2
+print(b)
+b = 1 + 4i
+print(a)

@@ -1,0 +1,79 @@
+use "lib/shapes.denic"
+use "lib/helpers.denic"
+struct Point { x: num, y: num }
+struct Player {
+    name: text
+    pos: Point
+    items: [text]
+}
+fn moved(p: Point, amount: num) -> Point { return Point(p.x + amount, p.y) }
+fn total() -> num { return board.len + origin.x }
+print(total())
+var origin: Point
+var p = Player("Ana", Point(1, 1/2), ["key"])
+var q = p
+q.pos.x = 10
+q.items.push("map")
+q.name += "!"
+print(p, q)
+print(p == q, p.pos == Point(y: 1/2, x: 1), Player(name: "x"), origin)
+print(p.pos.moved(4), [Point(1, 2), Point(3, 4)])
+var team = [p, q]
+team[0].pos.y = 7
+for t in team { print(t.name, t.pos.y, t.items.len) }
+print(p.pos.y)
+
+var s: Shape
+print(s, s.area())
+for z in [Circle(1), Rect(2, 3), Dot] { print(z, area(z)) }
+match Rect(w: 5, h: 1) {
+    Circle => print("round")
+    Rect(w, _) => { let d = w * 2; print("wide", d) }
+    else => print("?")
+}
+fn word(n: num) -> text { return match n { 0 => "zero", 1 => "one", -1 => "minus one", else => "many" } }
+print([0, 1, -1, 5].map(word), match "b" { "a" => 1, "b" => 2.5, else => sqrt(2) })
+
+enum Tree { Leaf, Node(left: Tree, value: num, right: Tree) }
+fn insert(t: Tree, v: num) -> Tree {
+    return match t {
+        Leaf => Node(Leaf, v, Leaf)
+        Node(l, x, r) => if v < x then Node(insert(l, v), x, r) else Node(l, x, insert(r, v))
+    }
+}
+fn walk(t: Tree) -> [num] { return match t { Leaf => [], Node(l, x, r) => join(walk(l), join([x], walk(r))) } }
+var tree: Tree
+for v in [5, 2, 8, 1, 9, 3] { tree = insert(tree, v) }
+print(walk(tree))
+print(insert(Leaf, 1))
+
+var board: {text: num} = {}
+board["b"] = 2
+board["a"] = 1
+board["b"] += 40
+print(board, board["b"], board.len, board.has("z"), board.get("z", -1))
+var copy = board
+copy.remove("b")
+print(board, copy, copy == {"a": 1}, board.keys(), board.values())
+var groups: {num: [text]} = {1/2: ["half"]}
+groups[2^100].push("big")
+groups[1/2].push("0.5")
+for k in groups { print(k, groups[k]) }
+var many: {num: num} = {}
+for i in 1..5000 { many[i] = i * i }
+for i in 1..5000 { if i % 2 == 0 { many.remove(i) } }
+print(many.len, many[4999], many.has(4998), many.values().sum())
+
+remember var hero = Point(0, 0)
+var shadow: Point
+bond shadow == moved(hero, 100)
+hero.x = 5
+hero.y = 1
+print(hero, shadow, hero.before)
+rewind hero by 2
+print(hero, shadow)
+idf(x) = x
+var l1 = [1, 2]
+var l2 = idf(l1)
+l2[0] = 9
+print(l1, l2)

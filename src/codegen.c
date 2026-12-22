@@ -1254,8 +1254,15 @@ static void collect_ids(Expr *e, NameList **l) {
 static void find_bonded(Stmt *s, NameList **l) {
     if (!s) return;
     if (s->kind == S_BOND) { collect_ids(s->a, l); collect_ids(s->b, l); }
+    if (s->kind == S_WHY) for (int i = 0; i < s->n; i++) { Expr id = {.kind = E_ID, .s = s->names[i]}; collect_ids(&id, l); }
     find_bonded(s->body, l); find_bonded(s->other, l);
     for (int i = 0; i < s->nlist; i++) find_bonded(s->list[i], l);
+}
+static void find_why(Stmt *s, NameList **l) {   // variables explained inside functions
+    if (!s) return;
+    if (s->kind == S_WHY) find_bonded(s, l);
+    find_why(s->body, l); find_why(s->other, l);
+    for (int i = 0; i < s->nlist; i++) find_why(s->list[i], l);
 }
 static bool in_list(NameList *l, const char *n) { for (; l; l = l->next) if (!strcmp(l->name, n)) return true; return false; }
 
@@ -1401,6 +1408,15 @@ static void gen_bond(Stmt *s) {
     }
     call_rt("dn_bond", 10, a);
 }
+// ---------- reasons ----------
+static void gen_why(Stmt *s) {
+    for (int i = 0; i < s->n; i++) {
+        Sym *y = lookup(s->names[i]);
+        if (!y) error_at(s->npos[i], "I don't know '%s'", s->names[i]);
+        if (y->kind != Y_CELL) error_at(s->npos[i], "why explains variables declared with var, but %s never changes", s->names[i]);
+        RT("dn_why", y->v);
+    }
+}
 // ---------- statements ----------
 static void gen_stmt(Stmt *s);
 static void gen_block(Stmt *b) {
@@ -1499,6 +1515,7 @@ static void gen_stmt(Stmt *s) {
             break;
         }
         case S_BOND: for (; s; s = s->other) gen_bond(s); break;
+        case S_WHY: gen_why(s); break;
         case S_SET: gen_set(s); break;
         case S_IF: {
             V c = as(s->a, &BOOL);
@@ -1596,7 +1613,7 @@ static void local_names(Stmt *s, NameList **l) {
 static bool changes_local(Expr *e, NameList *l) { while (e->kind == E_INDEX || e->kind == E_FIELD) e = e->a; return e->kind != E_ID || in_list(l, e->s); }
 static bool pure_stmt(Stmt *s, NameList *l) {
     if (!s) return true;
-    if (s->kind == S_BOND || s->kind == S_REWIND || s->remember) return impure(s->pos, "uses bonds or memory");
+    if (s->kind == S_BOND || s->kind == S_REWIND || s->kind == S_WHY || s->remember) return impure(s->pos, "uses bonds or memory");
     if (s->kind == S_SET && !changes_local(s->a, l)) return impure(s->pos, "changes a shared variable");
     if (!pure_expr(s->a) || !pure_expr(s->b) || !pure_stmt(s->body, l) || !pure_stmt(s->other, l)) return false;
     for (int i = 0; i < s->nlist; i++) if (!pure_stmt(s->list[i], l)) return false;
@@ -1798,6 +1815,7 @@ LinkInfo codegen(Program *p, const char *runtime_bc, const char *obj, const char
     cx.top = cx.lines = true; cx.block = 0;
     register_types();
     find_bonded(p->top, &cx.bonded);
+    for (Func *f = p->funcs; f; f = f->next) find_why(f->body, &cx.bonded);
     for (int i = 0; i < p->top->nlist; i++) gen_stmt(p->top->list[i]);
     Func *m = find_func("main");
     if (m && m->kind == F_FN) {

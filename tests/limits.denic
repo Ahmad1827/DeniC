@@ -1,0 +1,37 @@
+var x = 5
+bond 0 <= x <= 800
+x = 1000
+print(x)
+x = -3
+print(x)
+var hx, mx: num
+bond hx == 900 - mx
+bond hx <= 800
+mx = 50
+print(mx, hx)
+why mx
+var V, I, R: real
+bond V == I * R
+bond V <= 10
+I = 1
+R = 5
+I = 100
+print(I, V, R)
+why I
+var mouse = 0
+var p = 3
+bond p <= 50
+wish p == mouse
+print(p)
+mouse = 20
+print(p)
+mouse = 90
+print(p)
+why p
+p = 7
+print(p, mouse)
+var speed: num
+wish speed == 5
+print(speed)
+speed = 9
+print(speed)

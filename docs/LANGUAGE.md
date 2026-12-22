@@ -141,6 +141,17 @@ Linear systems of `num` are solved exactly. Others use Newton's method; `num` an
 
 `wish x == target` moves `x` to the target when it can, and as close as limits allow. A wish only changes its own variable and what follows from it. Everything else comes first: bonds, limits, and setting `x` yourself, which lasts until something the wish is connected to changes. Earlier wishes matter more. For a variable without a value, a wish is a default.
 
+## Why
+
+`why x` prints where the value of `x` comes from:
+
+```
+f = 212, from f == c * 9/5 + 32 (line 2)
+  c = 100, set on line 4
+```
+
+It also tells when a limit stopped a change, and for remembered variables what the value was before.
+
 ## Memory
 
 ```

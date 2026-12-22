@@ -360,6 +360,7 @@ static Stmt *stmt(void) {
     else if (accept("return")) { s->kind = S_RETURN; if (t->kind != T_NL && !is("}")) s->a = expr(); }
     else if (accept("break")) s->kind = S_BREAK;
     else if (accept("continue")) s->kind = S_CONTINUE;
+    else if (word("why")) { s->kind = S_WHY; t++; names(s); }
     else if (accept("rewind")) { s->kind = S_REWIND; names(s); if (accept("by")) s->a = expr(); }
     else if (is("match")) {
         s->kind = S_MATCH; t++;

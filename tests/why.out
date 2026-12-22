@@ -1,0 +1,12 @@
+f = 212, from f == c * 9/5 + 32 (line 2)
+  c = 100, set on line 4
+x has no value yet; it waits for x + y == s (line 7)
+x = 6, solved from x + y == s (line 7) and x - y == 2 (line 9)
+  s = 10, set on line 10
+s = 10, set on line 10
+m = 2, set on line 14
+  before that it was 1, set on line 13
+z = 6, from z == w * k (line 18)
+  k = 3, which never changes
+  w = 2, set on line 19
+c = 5, set on line 21

@@ -654,3 +654,55 @@ void dn_bond(Cell **vars, int n, void (**solve)(Cell **), bool (*check)(Cell **)
     enforce(g, b);
     remember(g, old);
 }
+
+// ---------- why ----------
+static char *shown(const Cell *c, const Slot *v) { return dn_text_of(v, c->desc); }
+static void explain(Cell *c, int depth, uint64_t s) {
+    printf("%*s%s ", depth * 2, "", c->name);
+    c->seen = s;
+    if (!c->known) {
+        printf("has no value yet");
+        bool any = false;
+        for (int i = 0; i < c->nbonds; i++) if (c->bonds[i]->r.kind == EQUAL) { printf("%s %s (line %d)", any ? "," : "; it waits for", c->bonds[i]->r.text, c->bonds[i]->r.line); any = true; }
+        putchar('\n');
+        return;
+    }
+    printf("= %s", shown(c, &c->val));
+    if (c->constant) { puts(", which never changes"); return; }
+    Cause *w = &c->why;
+    switch (w->how) {
+        case BY_SET:
+            if (w->limit) printf(", asked to be %s on line %d", shown(c, &w->asked), w->line);
+            else printf(", set on line %d", w->line);
+            break;
+        case BY_BOND:
+            if (!w->all) { printf(", from %s (line %d)", w->bond->r.text, w->bond->r.line); break; }
+            printf(", solved from ");
+            for (int i = 0; i < w->n; i++) printf("%s%s (line %d)", i ? (i == w->n - 1 ? " and " : ", ") : "", w->all[i]->r.text, w->all[i]->r.line);
+            break;
+        case BY_FLOW: printf(", moved by %s (line %d) as time flowed on line %d", w->bond->r.text, w->bond->r.line, w->line); break;
+        case BY_WISH: printf(", from the wish %s (line %d)", w->bond->r.text, w->bond->r.line); break;
+        case BY_LIMIT: printf(", moved inside the limit %s (line %d)", w->bond->r.text, w->bond->r.line); break;
+        default: break;
+    }
+    if (w->limit) printf(", but stopped by the limit %s (line %d)", w->limit->r.text, w->limit->r.line);
+    putchar('\n');
+    if (w->how == BY_SET || w->how == BY_LIMIT || !w->bond) return;
+    for (int i = 0; i < w->n; i++) {
+        Bond *b = w->all ? w->all[i] : w->bond;
+        for (int k = 0; k < b->n; k++) {
+            Cell *v = b->vars[k];
+            bool together = w->all && v->why.all == w->all;    // solved at the same time: it has the same explanation
+            if (v->seen != s && !together) explain(v, depth + 1, s);
+        }
+    }
+}
+void dn_why(Cell *c) {
+    explain(c, 0, ++stamp);
+    if (!avail(c)) return;
+    State *p = &c->past[c->npast - 1].own;
+    printf("  before that it was %s", shown(c, &p->val));
+    if (p->why.how == BY_SET) printf(", set on line %d", p->why.line);
+    else if (p->why.bond) printf(", from %s (line %d)", p->why.bond->r.text, p->why.bond->r.line);
+    putchar('\n');
+}

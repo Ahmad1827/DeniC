@@ -1,0 +1,128 @@
+// Two Hearts: a small puzzle game for Denisa.
+//
+// The two hearts are bonded: move one, and the other mirrors it.
+// WASD moves the left heart, the arrow keys move the right one.
+// Touched a thorn? Hold SPACE to rewind time.
+
+let message = "Two halves, one heart."
+let signature = "For Denisa, with all my love."
+
+let W = 900
+let H = 600
+let R = 14
+let speed = 190
+
+// The heart of the game: four variables, two bonds, and memory.
+remember 1200 var mx: real = 60
+remember 1200 var my: real = 300
+var hx, hy: real
+bond hx == 900 - mx
+bond hy == my
+
+var level = 1
+var moves = 0          // steps we may rewind in this level
+var clock: real = 0
+var caught = false     // stays true until you rewind
+
+// Walls are [x, y, width, height]
+fn walls(n: num) -> [[real]] {
+    if n == 1 { return [[200, 0, 20, 400], [560, 200, 20, 400]] }
+    if n == 2 { return [[130, 200, 20, 400], [250, 0, 20, 380], [530, 220, 20, 380]] }
+    return [[120, 0, 20, 250], [120, 350, 20, 250], [660, 0, 20, 420], [330, 180, 20, 420], [480, 0, 20, 90]]
+}
+// Thorns are [x, y, distance, speed, sideways?]
+fn thorns(n: num) -> [[real]] {
+    if n == 1 { return [] }
+    if n == 2 { return [[200, 300, 220, 1.6, 0], [590, 300, 200, 1.3, 0]] }
+    return [[180, 300, 230, 1.7, 0], [285, 500, 45, 2.2, 1], [610, 300, 240, 1.4, 0], [530, 130, 40, 1.9, 1]]
+}
+fn thorn_at(t: [real]) -> vec2 {
+    let swing = t[2] * sin(clock * t[3])
+    return if t[4] == 1 then vec2(t[0] + swing, t[1]) else vec2(t[0], t[1] + swing)
+}
+fn blocked(p: vec2) -> bool {
+    if p.x < R or p.x > W - R or p.y < R or p.y > H - R { return true }
+    for w in walls(level) {
+        let near = vec2(max(w[0], min(p.x, w[0] + w[2])), max(w[1], min(p.y, w[1] + w[3])))
+        if dist(p, near) < R { return true }
+    }
+    return false
+}
+fn hurt() -> bool {
+    for t in thorns(level) {
+        let p = thorn_at(t)
+        if dist(p, vec2(mx, my)) < R + 11 or dist(p, vec2(hx, hy)) < R + 11 { return true }
+    }
+    return false
+}
+fn axis(minus: text, plus: text) -> num {
+    var d = 0
+    if key.down(minus) { d -= 1 }
+    if key.down(plus) { d += 1 }
+    return d
+}
+fn centered(s: text, y: real, size: real, color: text) {
+    draw.text(s, vec2((W - draw.text_width(s, size)) / 2, y), size, color)
+}
+
+fn play(dt: real) {
+    clock += dt
+    let rewinding = key.down("space") and moves > 0
+    if rewinding { caught = false } else if moves > 0 and hurt() { caught = true }
+
+    if rewinding {
+        let n = min(moves, 3)
+        rewind mx, my by n         // hx and hy follow through their bonds
+        moves -= n
+    } else if not caught {
+        // Steer either heart: changing hx changes mx, and the other way round.
+        let old = vec2(mx, my)
+        let left = vec2(axis("a", "d"), axis("w", "s"))
+        let right = vec2(axis("left", "right"), axis("up", "down"))
+        let step = speed * dt
+        if norm(left) + norm(right) > 0 {
+            if left.x != 0 { mx += left.x * step } else { hx += right.x * step }
+            if blocked(vec2(mx, my)) or blocked(vec2(hx, hy)) { mx = old.x }
+            if left.y != 0 { my += left.y * step } else { hy += right.y * step }
+            if blocked(vec2(mx, my)) or blocked(vec2(hx, hy)) { my = old.y }
+            moves = min(moves + 1, 500)
+        }
+    }
+
+    draw.clear(if rewinding then "#1d2b4a" else "#241b2f")
+    draw.line(vec2(W / 2, 0), vec2(W / 2, H), 1, "#4a3b5c")
+    for w in walls(level) { draw.rect(vec2(w[0], w[1]), vec2(w[2], w[3]), "#6b5b8a") }
+    for t in thorns(level) {
+        draw.circle(thorn_at(t), 11, "orange")
+        draw.circle(thorn_at(t), 5, "yellow")
+    }
+    draw.heart(vec2(mx, my), 15, if caught then "gray" else "red")
+    draw.heart(vec2(hx, hy), 15, if caught then "gray" else "pink")
+    draw.text("level {level} of 3", vec2(16, 14), 20, "#b8a9c9")
+    if caught { centered("Ouch. Hold SPACE to rewind time.", 540, 24, "yellow") }
+    else if level == 1 { centered("WASD or arrow keys: bring the two hearts together", 560, 20, "#b8a9c9") }
+
+    if hx - mx < 34 {
+        level += 1
+        moves = 0
+        mx = 60
+        my = 300
+        clock = 0
+    }
+}
+fn ending(dt: real) {
+    clock += dt
+    draw.clear("#241b2f")
+    for i in 0..<24 {
+        let a = i * tau / 24 + clock / 4
+        draw.heart(vec2(450 + 330 * cos(a), 290 + 250 * sin(a)), 9, if i % 2 == 0 then "red" else "pink")
+    }
+    draw.heart(vec2(450, 210), 90 + 7 * sin(clock * 4), "red")
+    centered(message, 350, 36, "white")
+    centered(signature, 405, 24, "pink")
+}
+
+window.start(W, H, "Two Hearts")
+while window.open() {
+    if level <= 3 { play(window.dt()) } else { ending(window.dt()) }
+}

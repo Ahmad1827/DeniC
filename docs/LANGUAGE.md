@@ -8,9 +8,11 @@ Statements end at the end of the line (or with `;`). Comments start with `//`. C
 |---|---|
 | `num` | exact number: any whole number or fraction, no size limit |
 | `real` | fast approximate decimal; use it for games, roots and trigonometry |
+| `complex` | `3 + 4i`; `i` is the imaginary unit unless you use that name yourself |
 | `bool`, `text` | `true`/`false`, and `"text with {values} inside"` (write `\{` for a plain brace) |
 | `vec2` | a 2D point: `vec2(3, 4)`, with `.x` and `.y` |
 | `[num]`, `[[text]]`, ... | lists. `vec` is short for `[real]` |
+| `{text: num}`, ... | maps; keys are `text` or `num` |
 | `mat` | matrix of reals: `mat([1, 2], [3, 4])` |
 
 Number literals are exact, so `0.1` is one tenth. A `num` becomes `real` automatically when needed; the other way needs `round`, `floor`, `ceil` or `num`. Exact numbers print as fractions; use `real(x)` to see decimals.
@@ -24,7 +26,7 @@ let d = 10            // can't change
 a += 1                // also -= *= /=
 ```
 
-Lists are copied when assigned, so changing one never affects another. Parameters can't be changed.
+Lists, maps and structs are copied when assigned, so changing one never affects another. Parameters can't be changed.
 
 ## Operators
 
@@ -54,6 +56,53 @@ extern "m" fn cbrt(x: real) -> real  // call a C library
 ```
 
 Math functions accept any types that fit. Derivatives work for functions of one variable. `extern` also allows the C types `int` and `float`.
+
+Any function can also be called like a method: `x.f(a)` means `f(x, a)`.
+
+Short functions can be written in place, for the built-ins that take one: `x => x^2`, `(a, b) => a + b`. They can use the variables around them, except in `integral`, `root` and `plot`, where they only see top-level variables.
+
+## Structs
+
+```
+struct Point { x: num, y: num }
+
+var p = Point(1, 2)          // or Point(y: 2, x: 1); fields left out get a default value
+p.x += 5
+fn moved(p: Point, dx: num) -> Point { return Point(p.x + dx, p.y) }
+print(p.moved(3))
+```
+
+## Enums and match
+
+```
+enum Shape { Dot, Circle(r: real), Rect(w: real, h: real) }
+
+fn area(s: Shape) -> real {
+    return match s {
+        Dot        => 0
+        Circle(r)  => pi * r^2
+        Rect(w, h) => w * h
+    }
+}
+```
+
+`match` works as a value or as a statement (`Circle(r) => { ... }`), and also on numbers and text. An enum match must handle every variant or have an `else`. Use `_` for a field you don't need. Enums can contain themselves, so trees are easy; see `examples/algebra.denic`. A variable without a value starts as the first variant.
+
+## Maps
+
+```
+var ages = {"Ana": 30}
+var empty: {text: num} = {}
+ages["Dan"] = 25
+ages["Dan"]                 // stops if the key is missing
+ages.get("Eva", 0)          // 0 if it is missing
+ages.has("Ana")   ages.remove("Ana")   ages.keys()   ages.values()   ages.len
+for name in ages { ... }    // in the order they were added
+```
+
+## Modules
+
+`use "shapes.denic"` brings in another file, found relative to the current one. Each file is loaded once. All names are shared, and code outside functions runs at that point.
 
 ## Bonds
 
@@ -99,12 +148,18 @@ divide biggest(a: [num]) -> num {
 ## Built-in functions
 
 - **Math**: `abs min max floor ceil round gcd lcm sqrt exp ln log10 sin cos tan asin acos atan atan2 sinh cosh tanh`, and the constants `pi`, `tau`, `e`
-- **Calculus**: `integral(f, a, b)`, `root(f, guess)`
+- **Complex**: `re im conj arg abs`; `sqrt exp ln sin cos tan` accept complex numbers too
+- **Calculus**: `integral(f, a, b)`, `root(f, guess)`, `formula(f')` gives the derivative as text
+- **Algebra**: `roots([1, 0, -4])` finds every root of x^2 - 4; `fft(list)`, `ifft(list)`
+- **Plots**: `plot(f, g, from, to)` opens a window; add `"file.png"` to save a picture instead
 - **Vectors**: `dot norm unit dist`; vectors also support `+`, `-` and multiplying or dividing by a number
 - **Matrices**: `transpose det inverse identity(n) solve(A, b)`, `m[row, column]`, `.rows`, `.cols`
-- **Lists**: `sum sort merge(sorted, sorted) join(a, b) map(f, list) fill(count, value)`, `list.push(x)`, `list.pop()`, `.len`. Indexes start at 0
+- **Lists**: `sum sort merge(sorted, sorted) join(a, b) map(f, list) fill(count, value)`, `slice(from, to) reverse find contains`, `list.push(x)`, `list.pop()`, `list.remove(index)`, `.len`. Indexes start at 0
+- **With functions**: `list.map(x => ...)`, `filter`, `any`, `all`, `sort_by(x => ...)`, `reduce(start, (total, x) => ...)`
+- **Text**: `split trim upper lower replace find contains starts ends slice reverse`, `list.join(", ")`, `text[0]`, `.len`. `upper` and `lower` only change A-Z
+- **Files**: `read_file(path)`, `write_file(path, text)`, `append_file(path, text)`, `file_exists(path)`
 - **Conversion**: `num real text`
-- **Other**: `print(...)`, `input("question")`, `random()`, `random(1, 6)`, `stop("message")`
+- **Other**: `print(...)`, `input("question")`, `random()`, `random(1, 6)`, `stop("message")`, `args()` (words after the file name), `clock()` (seconds, for timing)
 
 ## Games
 
@@ -118,10 +173,12 @@ while window.open() {            // one round per frame
 
 - `window.dt()` seconds since the last frame, `window.time()`, `window.close()`, `window.screenshot("file.png")`
 - `draw.clear(color)`, `draw.circle(pos, radius, color)`, `draw.ring(pos, inner, outer, color)`, `draw.rect(pos, size, color)`, `draw.line(from, to, width, color)`, `draw.heart(pos, size, color)`, `draw.text(text, pos, size, color)`, `draw.text_width(text, size)`
-- `key.down("left")`, `key.pressed("space")`, `mouse.pos()`, `mouse.down()`, `mouse.pressed()`
+- `draw.triangle(a, b, c, color)`, `draw.image(path, pos, scale)`
+- `sound.tone(frequency, seconds)`, `sound.play("file.wav")`
+- `key.down("left")`, `key.pressed("space")`, `key.released("space")`, `mouse.pos()`, `mouse.down()`, `mouse.pressed()`
 
 Colors are names (`"red"`, `"pink"`, ...) or codes like `"#ff8800"`.
 
 ## Not there yet
 
-Structs, separate modules, sound, a debugger, and exact matrices.
+Storing functions in variables, private names in modules, a debugger, and exact matrices.

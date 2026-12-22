@@ -437,12 +437,16 @@ static void variant(TypeDef *d, char *name, Pos p, const char *close) {
     VariantDef v = {.pos = p, .name = name};
     int nt = 0;
     for (skip_nl(); !is(close); skip_nl()) {
-        Pos q = t->pos;
-        char *f = ident("a field name");
-        for (int i = 0; i < v.n; i++) if (!strcmp(v.fields[i], f)) error_at(q, "two fields are both called %s", f);
+        int first = v.n;
+        do {      // r, area: real
+            Pos q = t->pos;
+            char *f = ident("a field name");
+            for (int i = 0; i < v.n; i++) if (!strcmp(v.fields[i], f)) error_at(q, "two fields are both called %s", f);
+            PUSH(v.fields, v.n, f);
+        } while (accept(","));
         expect(":");
         TypeRef *r = type();
-        PUSH(v.fields, v.n, f); PUSH(v.types, nt, r);
+        for (int i = first; i < v.n; i++) PUSH(v.types, nt, r);
         if (!accept(",") && t->kind != T_NL && !is(close)) error_at(t->pos, "I didn't expect '%s' here", t->s);
     }
     t++;

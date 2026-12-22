@@ -1,0 +1,4 @@
+var a, b: num
+bond a == b + 1
+b = 1
+a = 5 keeping b

@@ -1325,10 +1325,49 @@ static V solver(Stmt *s, Sym **v, int n, int k, int method) {
     trying = outer;
     return fn;
 }
+// Compiles the parts of a bond. v: its variables; out: the arguments of dn_bond after the variables.
+static void compile_bond(Stmt *s, Sym **v, int n, V out[9]) {
+    int lhs = -1;
+    if (s->a->kind == E_ID) for (int i = 0; i < n; i++) if (!strcmp(s->a->s, v[i]->name)) lhs = i;
+    V resid = LLVMConstNull(ptr);
+    int kind = 0;
+    // Check function first: it also reports type errors in the equation.
+    V check = bond_fn("holds", i1);
+    LLVMAddAttributeAtIndex(check, 0, LLVMCreateEnumAttribute(C, LLVMGetEnumAttributeKindForName("zeroext", 7), 0));
+    Ctx old = enter(check, &BOOL);
+    bind(v, n, LLVMGetParam(check, 0), -1, NULL);
+    Val a = value(s->a, NULL), b = value(s->b, NULL);
+    bool scalar = is_scalar(a.t) && is_scalar(b.t), exact = a.t->k == K_NUM && b.t->k == K_NUM;
+    LLVMBuildRet(B, close_to(a, b, s->pos));
+    leave(old);
+    if (scalar) {
+        kind = exact ? 'n' : 'r';
+        resid = LLVMAddFunction(M, "residual", LLVMFunctionType(tvoid, (LT[]){ptr, ptr}, 2, false));
+        old = enter(resid, &NONE);
+        bind(v, n, LLVMGetParam(resid, 0), -1, NULL);
+        LLVMBuildStore(B, residual(s, exact ? &NUM : &REAL), LLVMGetParam(resid, 1));
+        LLVMBuildRetVoid(B);
+        leave(old);
+    }
+    V *solve = xalloc(sizeof(V) * (size_t)n);
+    for (int i = 0; i < n; i++) {
+        solve[i] = NULL;
+        if (v[i]->kind == Y_CELL) {
+            solve[i] = solver(s, v, n, i, 0);
+            if (!solve[i]) solve[i] = solver(s, v, n, i, 1);
+        }
+        if (!solve[i]) solve[i] = LLVMConstNull(ptr);
+    }
+    V table = LLVMAddGlobal(M, LLVMArrayType2(ptr, (unsigned)n), "solvers");
+    LLVMSetInitializer(table, LLVMConstArray2(ptr, solve, (unsigned)n));
+    LLVMSetLinkage(table, LLVMInternalLinkage);
+    V all[] = {ci32(n), table, check, resid, ci32(s->op), ci32(kind), ci32(lhs), ci32(s->pos.line), cstr(s->text)};
+    memcpy(out, all, sizeof all);
+}
 static void gen_bond(Stmt *s) {
     NameList *ids = NULL;
     collect_ids(s->a, &ids); collect_ids(s->b, &ids);
-    Sym *v[64]; int n = 0, lhs = -1, free = 0;
+    Sym *v[64]; int n = 0, free = 0;
     for (NameList *l = ids; l; l = l->next) {
         Sym *y = lookup(l->name);
         if (!y) continue;    // pi, e, or an error reported below
@@ -1339,39 +1378,21 @@ static void gen_bond(Stmt *s) {
         } else if (!y->constant) error_at(s->pos, "%s can't be used in this bond", y->name);
         v[n++] = y;
     }
-    // Check function first: it also reports type errors in the equation.
-    V check = bond_fn("holds", i1);
-    LLVMAddAttributeAtIndex(check, 0, LLVMCreateEnumAttribute(C, LLVMGetEnumAttributeKindForName("zeroext", 7), 0));
-    Ctx old = enter(check, &BOOL);
-    bind(v, n, LLVMGetParam(check, 0), -1, NULL);
-    Val a = value(s->a, NULL), b = value(s->b, NULL);
-    LLVMBuildRet(B, close_to(a, b, s->pos));
-    leave(old);
+    V a[10];
+    compile_bond(s, v, n, a + 1);
     if (!free) error_at(s->pos, "a bond needs at least one variable declared with var");
-    V *solve = xalloc(sizeof(V) * (size_t)n);
-    V arr = alloca_(LLVMArrayType2(ptr, (unsigned)n));
+    V arr = a[0] = alloca_(LLVMArrayType2(ptr, (unsigned)n));
     for (int i = 0; i < n; i++) {
         V cell = v[i]->v;
-        solve[i] = NULL;
-        if (v[i]->kind == Y_CELL) {
-            solve[i] = solver(s, v, n, i, 0);
-            if (!solve[i]) solve[i] = solver(s, v, n, i, 1);
-            if (s->a->kind == E_ID && !strcmp(s->a->s, v[i]->name)) lhs = i;
-        } else {
-            V slot = alloca_(tnum);
-            LLVMBuildStore(B, read_sym(v[i]), slot);
+        if (v[i]->kind != Y_CELL) {
+            V slot = slot_of(read_sym(v[i]));
             cell = alloca_(tcell);
-            RT("dn_const_cell", cell, slot);
+            RT("dn_const_cell", cell, slot, cstr(v[i]->name), cstr(v[i]->t->desc));
         }
-        if (!solve[i]) solve[i] = LLVMConstNull(ptr);
         LLVMBuildStore(B, cell, offset(arr, 8L * i));
     }
-    V table = LLVMAddGlobal(M, LLVMArrayType2(ptr, (unsigned)n), "solvers");
-    LLVMSetInitializer(table, LLVMConstArray2(ptr, solve, (unsigned)n));
-    LLVMSetLinkage(table, LLVMInternalLinkage);
-    RT("dn_bond", arr, ci32(n), table, check, ci32(lhs), ci32(s->pos.line), cstr(s->text));
+    call_rt("dn_bond", 10, a);
 }
-
 // ---------- statements ----------
 static void gen_stmt(Stmt *s);
 static void gen_block(Stmt *b) {
@@ -1396,7 +1417,7 @@ static void gen_var(Stmt *s) {
         Sym *y = declare(s->names[i], t, cell ? Y_CELL : Y_MEM, mem, false, s->npos[i]);
         y->remember = s->remember;
         if (cell) {
-            RT("dn_cell_init", mem, cstr(y->name), cb(s->remember), ci(s->limit));
+            RT("dn_cell_init", mem, cstr(y->name), cb(s->remember), ci(s->limit), cstr(t->desc));
             if (init) { V tmp = alloca_(tnum); LLVMBuildStore(B, init, tmp); RT("dn_cell_set", mem, tmp, LLVMConstNull(ptr), ci32(0)); }
         } else LLVMBuildStore(B, init ? init : is_ref(t) ? RT("dn_zero_ref", cstr(t->desc)) : zero(t), mem);
     }
@@ -1515,10 +1536,12 @@ static void gen_stmt(Stmt *s) {
             break;
         case S_REWIND: {
             V n = s->a ? as_int(s->a) : ci(1);
+            V arr = alloca_(LLVMArrayType2(ptr, (unsigned)s->n));
             for (int i = 0; i < s->n; i++) {
                 Expr id = {.kind = E_ID, .s = s->names[i], .pos = s->npos[i]};
-                RT("dn_rewind", cell_of(&id, "rewind")->v, n);
+                LLVMBuildStore(B, cell_of(&id, "rewind")->v, offset(arr, 8L * i));
             }
+            RT("dn_rewind", arr, ci32(s->n), n);
             break;
         }
         case S_EXPR:
@@ -1734,7 +1757,7 @@ static void setup_types(void) {
     tnum = LLVMStructTypeInContext(C, (LT[]){i64, i64}, 2, false);
     tvec2 = LLVMStructTypeInContext(C, (LT[]){f64, f64}, 2, false);
     tlist = LLVMStructTypeInContext(C, (LT[]){i64, i64, ptr}, 3, false);
-    tcell = LLVMArrayType2(i64, 16);
+    tcell = LLVMArrayType2(i64, 32);
     NONE.ll = tvoid; NUM.ll = tnum; REAL.ll = f64; BOOL.ll = i1; TEXT.ll = ptr; VEC2.ll = tvec2; MAT.ll = ptr; EMPTY.ll = ptr;
     COMPLEX.ll = tvec2; CINT.ll = i32; CFLOAT.ll = LLVMFloatTypeInContext(C);
 }

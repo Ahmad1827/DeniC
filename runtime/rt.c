@@ -68,6 +68,18 @@ __attribute__((no_sanitize("address"))) static void scan(const char *lo, const c
         }
     }
 }
+// Scratch memory for bonds: taken and given back in order, so changing a variable makes no garbage.
+enum { POOL = 1 << 20 };
+static char *pool;
+static size_t pool_used;
+static void *scratch(size_t size) {
+    size = (size + 15) & ~(size_t)15;
+    if (parallel || pool_used + size > POOL) return dn_alloc(size, true);
+    if (!pool && !(pool = malloc(POOL))) dn_fail("out of memory");
+    void *p = pool + pool_used;
+    pool_used += size;
+    return memset(p, 0, size);
+}
 __attribute__((noinline)) static void collect(void) {
     jmp_buf regs;
     setjmp(regs);
@@ -79,6 +91,7 @@ __attribute__((noinline)) static void collect(void) {
     qsort(table, ntable, sizeof *table, by_addr);
     scan((char *)&regs, stack_base);
     scan(__data_start, _end);
+    if (pool) scan(pool, pool + pool_used);
     while (ntodo) { Obj *o = todo[--ntodo]; scan((char *)(o + 1), (char *)(o + 1) + o->size); }
     Obj *keep = NULL;
     size_t bytes = 0, count = 0;

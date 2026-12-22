@@ -106,18 +106,32 @@ for name in ages { ... }    // in the order they were added
 
 ## Bonds
 
-`bond left == right` keeps an equation true. It belongs in the same block as its variables.
+`bond left == right` keeps an equation true. It belongs in the same block as its variables, and it only notices the variables written in it, not those used inside functions it calls.
 
 When a variable changes, DeniC decides what to update like this:
 
 1. If exactly one variable has no value yet, it is computed.
 2. If only one variable is free to change, it changes.
 3. Otherwise, a variable standing alone on the left side changes: with `bond V == I * R`, changing `I` updates `V`.
-4. Otherwise, the program stops and asks you to say what stays the same: `V = 20 keeping R`.
+4. Otherwise, bonds are taken together, and variables you set yourself stay as they are.
+5. If there is still more than one answer, the program stops and asks you to say what stays the same: `V = 20 keeping R`.
 
 Changes travel through chains of bonds. Contradictions and equations with no solution stop the program with a message.
 
 Equations are solved by algebra where possible. If not, `real` variables use Newton's method and `num` variables work when the equation is linear. Equations can have several solutions: for `a^2 == b`, DeniC keeps the sign `a` already had (positive at first); Newton's method finds one near the current value.
+
+### Together
+
+Several bonds can decide variables that none of them decides alone:
+
+```
+var x, y: num
+bond x + y == 10
+bond x - y == 2
+print(x, y)                 // 6 4
+```
+
+Linear systems of `num` are solved exactly. Others use Newton's method; `num` answers are then checked exactly, so declare the variables as `real` if the solution isn't a fraction. Variables the bonds don't decide have no value yet.
 
 ## Memory
 
@@ -132,7 +146,7 @@ rewind x                    // undo one change, and what it did to bonded variab
 rewind x, p by 5
 ```
 
-Rewinding further than the beginning stops at the beginning.
+Rewinding further than the beginning stops at the beginning. Everything bonded to the variable returns to that moment as well, even if it isn't remembered itself.
 
 ## Divide
 
@@ -143,7 +157,7 @@ divide biggest(a: [num]) -> num {
 }
 ```
 
-`none` handles an empty list and is optional. A case can also be a block: `two l, r => { ... return x }`. Lists of 512 or more items are split across CPU cores, so the cases can't print, read input, use `random`, or change shared variables.
+`none` handles an empty list and is optional. A case can also be a block: `two l, r => { ... return x }`. Lists of 512 or more items are split across CPU cores, so the cases can't print, read input, use `random`, change shared variables, or use bonds.
 
 ## Built-in functions
 

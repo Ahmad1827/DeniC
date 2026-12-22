@@ -1,45 +1,73 @@
-// Bonds and memory. A Cell is a variable that is bonded and/or remembered.
+// Bonds, wishes, limits, time and memory.
+// A Cell is a variable that is bonded, remembered or explained. Every change to cells goes through move().
 #include "rt.h"
 #include <string.h>
 
 typedef struct Cell Cell;
 typedef struct Bond Bond;
-typedef struct { Cell **cells; Slot *vals; bool *known; int n; } Snapshot;
-typedef struct { Slot own; Snapshot *snap; uint64_t tx; } Past;
+enum { EQUAL, LIMIT, WISH, RATE };                                   // Bond.kind; codegen.c uses the same numbers
+enum { BY_NOBODY, BY_SET, BY_BOND, BY_FLOW, BY_WISH, BY_LIMIT };     // Cause.how
+// Why a cell has its value. `limit` stopped the change on its way to `asked`.
+typedef struct { int how, line, n; Bond *bond, **all, *limit; Slot asked; } Cause;
+typedef struct { Slot val; bool known, given; uint64_t moved; Cause why; } State;
+typedef struct { Cell **cells; State *old; int n; } Snapshot;
+typedef struct { State own; Snapshot *snap; uint64_t tx; } Past;
 struct Cell {
     Slot val;            // must stay first: solvers receive Cell** as Slot**
     bool known;          // offset 16, read directly by compiled code
+    bool given;          // set by the program, not worked out
     bool constant, remember;
-    int nbonds, capbonds;
-    const char *name;
+    int nbonds, capbonds, slot;
+    const char *name, *desc;
     Bond **bonds;
     Past *past;
     int64_t npast, cappast, limit;
-    uint64_t seen, fixed, changed;
+    uint64_t seen, fixed, changed, moved;
+    Cause why;
 };
-_Static_assert(sizeof(Cell) <= 128 && offsetof(Cell, known) == 16, "layout used by codegen.c");
-struct Bond {
-    Cell **vars;
+_Static_assert(sizeof(Cell) <= 256 && offsetof(Cell, known) == 16, "layout used by codegen.c");
+typedef struct {
     void (**solve)(Cell **);     // one per variable; NULL if it can't be solved for it
     bool (*check)(Cell **);
-    int n, lhs, line;            // lhs: variable alone on the left side, or -1
+    void (*resid)(Cell **, Slot *);   // left - right, for solving several bonds together; the speed, for RATE
+    int kind;
+    char rkind;                  // what resid gives: 'n', 'r', 'v' or 'c'
+    int lhs, line;               // lhs: variable alone on the left side, or -1
     const char *text;
-    uint64_t seen, used;
+} Rule;
+struct Bond {
+    Rule r;
+    Cell **vars;
+    int n, slot;
+    uint64_t id, seen, used, fresh;
 };
-static uint64_t stamp, tx;
+// Each thread has its own: divide may build bonded structs in parallel.
+static _Thread_local uint64_t stamp, tx, bond_id;
 
-void dn_cell_init(Cell *c, const char *name, bool remember, int64_t limit) {
+#define NEW(type, n) ((type *)dn_alloc(sizeof(type) * (size_t)((n) ? (n) : 1), true))
+#define TEMP(type, n) ((type *)scratch(sizeof(type) * (size_t)((n) ? (n) : 1)))   // valid until pool_used is set back
+static void cell_setup(Cell *c, const char *name, const char *desc) {
     memset(c, 0, sizeof *c);
-    c->name = name; c->remember = remember; c->limit = limit;
+    c->name = name; c->desc = desc;
+    if (*desc == 'n') c->val.n.d = 1;
+    if (*desc == 't') c->val.t = "";
+}
+void dn_cell_init(Cell *c, const char *name, bool remember, int64_t limit, const char *desc) {
+    cell_setup(c, name, desc);
+    c->remember = remember; c->limit = limit;
+}
+void dn_const_cell(Cell *c, const Slot *v, const char *name, const char *desc) {
+    cell_setup(c, name, desc);
+    c->val = *v; c->known = c->constant = true;
 }
 _Noreturn void dn_unknown(const char *name) { dn_fail("%s has no value yet", name); }
 
-// Collect everything connected to c through bonds.
+// ---------- groups: everything connected through bonds ----------
 typedef struct { Cell **c; int n; Bond **b; int nb; } Group;
 static Group group_of(Cell *c) {
     Group g = {0};
     int cc = 8, cb = 8;
-    g.c = dn_alloc(8 * (size_t)cc, true); g.b = dn_alloc(8 * (size_t)cb, true);
+    g.c = NEW(Cell *, cc); g.b = NEW(Bond *, cb);
     uint64_t s = ++stamp;
     c->seen = s; g.c[g.n++] = c;
     for (int i = 0; i < g.n; i++)
@@ -47,49 +75,298 @@ static Group group_of(Cell *c) {
             Bond *b = g.c[i]->bonds[j];
             if (b->seen == s) continue;
             b->seen = s;
-            if (g.nb == cb) { Bond **t = dn_alloc(16 * (size_t)cb, true); memcpy(t, g.b, 8 * (size_t)cb); g.b = t; cb *= 2; }
+            if (g.nb == cb) { Bond **t = NEW(Bond *, cb * 2); memcpy(t, g.b, 8 * (size_t)cb); g.b = t; cb *= 2; }
             g.b[g.nb++] = b;
             for (int k = 0; k < b->n; k++) {
                 Cell *v = b->vars[k];
                 if (v->constant || v->seen == s) continue;
                 v->seen = s;
-                if (g.n == cc) { Cell **t = dn_alloc(16 * (size_t)cc, true); memcpy(t, g.c, 8 * (size_t)cc); g.c = t; cc *= 2; }
+                if (g.n == cc) { Cell **t = NEW(Cell *, cc * 2); memcpy(t, g.c, 8 * (size_t)cc); g.c = t; cc *= 2; }
                 g.c[g.n++] = v;
             }
         }
     return g;
 }
-static void push_past(Cell *c, Slot own, Snapshot *snap) {
-    if (c->limit && c->npast >= 2 * c->limit) {   // drop the oldest half
-        memmove(c->past, c->past + (c->npast - c->limit), (size_t)c->limit * sizeof(Past));
-        c->npast = c->limit;
-        memset(c->past + c->npast, 0, (size_t)(c->cappast - c->npast) * sizeof(Past));
-    }
-    if (c->npast == c->cappast) {
-        c->cappast = c->cappast ? c->cappast * 2 : 8;
-        Past *p = dn_alloc((size_t)c->cappast * sizeof(Past), true);
-        if (c->npast) memcpy(p, c->past, (size_t)c->npast * sizeof(Past));
-        c->past = p;
-    }
-    c->past[c->npast++] = (Past){own, snap, tx};
+static State state_of(const Cell *c) { return (State){c->val, c->known, c->given, c->moved, c->why}; }
+static void set_state(Cell *c, const State *s) { c->val = s->val; c->known = s->known; c->given = s->given; c->moved = s->moved; c->why = s->why; }
+static State *save_states(Group g) {
+    State *s = NEW(State, g.n);
+    for (int i = 0; i < g.n; i++) s[i] = state_of(g.c[i]);
+    return s;
+}
+static State *temp_states(Group g) {
+    State *s = TEMP(State, g.n);
+    for (int i = 0; i < g.n; i++) s[i] = state_of(g.c[i]);
+    return s;
+}
+static void restore(Group g, const State *s) { for (int i = 0; i < g.n; i++) set_state(g.c[i], &s[i]); }
+
+// ---------- solving one bond, or several together ----------
+static void worked_out(Cell *t, uint64_t s, Cause why) {
+    t->known = true; t->given = false;
+    t->fixed = t->changed = s; t->moved = tx;
+    t->why = why;
 }
 static void solve_for(Bond *b, int k, uint64_t s) {
     Cell *t = b->vars[k];
-    if (!b->solve[k]) dn_fail("can't work out %s from the bond on line %d (%s); if it is exact, try declaring it as real", t->name, b->line, b->text);
-    b->solve[k](b->vars);
-    if (!b->check(b->vars)) dn_fail("no value of %s fits the bond on line %d (%s)", t->name, b->line, b->text);
-    t->known = true;
-    t->fixed = t->changed = s;
+    if (!b->r.solve[k]) dn_fail("can't work out %s from the bond on line %d (%s); if it is exact, try declaring it as real", t->name, b->r.line, b->r.text);
+    b->r.solve[k](b->vars);
+    if (!b->r.check(b->vars)) dn_fail("no value of %s fits the bond on line %d (%s)", t->name, b->r.line, b->r.text);
+    worked_out(t, s, (Cause){.how = BY_BOND, .bond = b, .n = 1});
+    b->used = s;
 }
-// Push changes through the group until every bond holds again.
+static char *lines_of(Bond **e, int k) {
+    char *s = "";
+    for (int i = 0; i < k; i++) s = dn_concat(dn_concat(s, i ? (i == k - 1 ? " and " : ", ") : ""), dn_num_text((Num){e[i]->r.line, 1}));
+    return s;
+}
+static char *names_of(Cell **x, int k) {
+    char *s = "";
+    for (int i = 0; i < k; i++) s = dn_concat(dn_concat(s, i ? (i == k - 1 ? " and " : ", ") : ""), x[i]->name);
+    return s;
+}
+static bool all_hold(Bond **e, int k) {
+    Trap t;
+    if (TRAPPED(t)) return false;
+    for (int i = 0; i < k; i++) if (!e[i]->r.check(e[i]->vars)) { trap = t.outer; return false; }
+    trap = t.outer;
+    return true;
+}
+static bool residuals_exact(Bond **e, Cell **x, const Num *at, int k, Num *r) {
+    Trap t;
+    if (TRAPPED(t)) return false;
+    for (int i = 0; i < k; i++) x[i]->val.n = at[i];
+    for (int i = 0; i < k; i++) { Slot o; e[i]->r.resid(e[i]->vars, &o); r[i] = o.n; }
+    trap = t.outer;
+    return true;
+}
+static const Num zero_ = {0, 1}, one_ = {1, 1};
+// Exact elimination. 1: solved, 0: doesn't decide every variable, -1: not a linear system
+static int solve_exact(Bond **e, Cell **x, int k) {
+    for (int i = 0; i < k; i++) if (*x[i]->desc != 'n' || e[i]->r.rkind != 'n') return -1;
+    int w = k + 1;
+    Num *a = NEW(Num, k * w), *p = NEW(Num, k), *r0 = NEW(Num, k), *r = NEW(Num, k), *sum = NEW(Num, k);
+    for (int i = 0; i < k; i++) p[i] = zero_;
+    if (!residuals_exact(e, x, p, k, r0)) return -1;
+    memcpy(sum, r0, sizeof(Num) * (size_t)k);
+    for (int j = 0; j < k; j++) {
+        p[j] = one_;
+        if (!residuals_exact(e, x, p, k, r)) return -1;
+        p[j] = zero_;
+        for (int i = 0; i < k; i++) {
+            a[i * w + j] = dn_num_sub(r[i], r0[i]);
+            sum[i] = dn_num_add(sum[i], dn_num_mul(a[i * w + j], (Num){j + 2, 1}));
+        }
+    }
+    for (int j = 0; j < k; j++) p[j] = (Num){j + 2, 1};      // is it really linear?
+    if (!residuals_exact(e, x, p, k, r)) return -1;
+    for (int i = 0; i < k; i++) if (dn_num_cmp(r[i], sum[i])) return -1;
+    for (int i = 0; i < k; i++) a[i * w + k] = dn_num_sub(zero_, r0[i]);
+    int row = 0;
+    for (int j = 0; j < k; j++) {
+        int q = row;
+        while (q < k && !dn_num_cmp(a[q * w + j], zero_)) q++;
+        if (q == k) continue;
+        for (int i = 0; i < w; i++) { Num t = a[q * w + i]; a[q * w + i] = a[row * w + i]; a[row * w + i] = t; }
+        for (int i = 0; i < k; i++) {
+            if (i == row) continue;
+            Num f = dn_num_div(a[i * w + j], a[row * w + j]);
+            for (int m = j; m < w; m++) a[i * w + m] = dn_num_sub(a[i * w + m], dn_num_mul(f, a[row * w + m]));
+        }
+        row++;
+    }
+    for (int i = row; i < k; i++) if (dn_num_cmp(a[i * w + k], zero_)) dn_fail("the bonds on lines %s contradict each other: no %s fits them all", lines_of(e, k), names_of(x, k));
+    if (row < k) return 0;
+    for (int i = 0; i < k; i++) x[i]->val.n = dn_num_div(a[i * w + k], a[i * w + i]);
+    return 1;
+}
+static bool residuals_real(Bond **e, Cell **x, const double *at, int k, double *r) {
+    Trap t;
+    if (TRAPPED(t)) return false;
+    for (int i = 0; i < k; i++) if (*x[i]->desc == 'n') x[i]->val.n = dn_num_of_real(at[i]); else x[i]->val.r = at[i];
+    bool ok = true;
+    for (int i = 0; i < k; i++) {
+        Slot o;
+        e[i]->r.resid(e[i]->vars, &o);
+        r[i] = e[i]->r.rkind == 'n' ? dn_num_real(o.n) : o.r;
+        ok &= isfinite(r[i]) != 0;
+    }
+    trap = t.outer;
+    return ok;
+}
+static double size_of(const double *r, int k) { double s = 0; for (int i = 0; i < k; i++) s += r[i] * r[i]; return s; }
+static bool gauss(double *a, double *b, int k) {   // a is k by k; the answer replaces b
+    for (int j = 0; j < k; j++) {
+        int q = j; double big = 0;
+        for (int i = 0; i < k; i++) big = fmax(big, fabs(a[i * k + j]));
+        for (int i = j; i < k; i++) if (fabs(a[i * k + j]) > fabs(a[q * k + j])) q = i;
+        if (!(fabs(a[q * k + j]) > 1e-9 * fmax(big, 1e-300))) return false;
+        for (int m = 0; m < k; m++) { double t = a[q * k + m]; a[q * k + m] = a[j * k + m]; a[j * k + m] = t; }
+        double t = b[q]; b[q] = b[j]; b[j] = t;
+        for (int i = 0; i < k; i++) {
+            if (i == j) continue;
+            double f = a[i * k + j] / a[j * k + j];
+            for (int m = j; m < k; m++) a[i * k + m] -= f * a[j * k + m];
+            b[i] -= f * b[j];
+        }
+    }
+    for (int j = 0; j < k; j++) b[j] /= a[j * k + j];
+    return true;
+}
+static Num nearby_fraction(double x) {   // the simplest fraction this could be a rounding of
+    double v = fabs(x), t = v; int64_t n0 = 0, d0 = 1, n = 1, d = 0;
+    for (int i = 0; i < 40; i++) {
+        double f = floor(t);
+        if (f * (double)n + (double)n0 > 1e15 || f * (double)d + (double)d0 > 1e7) break;
+        int64_t n1 = (int64_t)f * n + n0, d1 = (int64_t)f * d + d0;
+        n0 = n; d0 = d; n = n1; d = d1;
+        if (fabs((double)n / (double)d - v) <= 1e-11 * fmax(1, v) || t == f) break;
+        t = 1 / (t - f);
+    }
+    return d ? (Num){x < 0 ? -n : n, d} : dn_num_of_real(x);
+}
+// Newton's method in several variables. 1: solved, 0: the bonds don't decide every variable
+static int solve_newton(Bond **e, Cell **x, int k) {
+    static const double starts[] = {0, 1, 0.1, 10, -1, 100, -10, 1000};
+    size_t row = sizeof(double) * (size_t)k;
+    double *p = dn_alloc(row, false), *r = dn_alloc(row, false), *up = dn_alloc(row, false), *down = dn_alloc(row, false),
+           *q = dn_alloc(row, false), *step = dn_alloc(row, false), *jac = dn_alloc(row * (size_t)k, false), *first = dn_alloc(row, false);
+    bool known = true, exact = true, regular = false;
+    for (int i = 0; i < k; i++) {
+        known &= x[i]->known; exact &= *x[i]->desc == 'n';
+        first[i] = *x[i]->desc == 'n' ? dn_num_real(x[i]->val.n) : x[i]->val.r;
+    }
+    for (int st = known ? 0 : 1; st < 8; st++) {
+        for (int i = 0; i < k; i++) p[i] = st ? starts[st] * (1 + 0.37 * i) : first[i];
+        if (!residuals_real(e, x, p, k, r)) continue;
+        for (int it = 0; it < 100; it++) {
+            double err = size_of(r, k);
+            if (err == 0) break;
+            bool ok = true;
+            for (int j = 0; j < k && ok; j++) {
+                double at = p[j], h = 1e-6 * fmax(1, fabs(at));
+                p[j] = at + h; ok = residuals_real(e, x, p, k, up);
+                p[j] = at - h; ok = ok && residuals_real(e, x, p, k, down);
+                p[j] = at;
+                for (int i = 0; i < k; i++) jac[i * k + j] = (up[i] - down[i]) / (2 * h);
+            }
+            if (!ok) break;
+            memcpy(step, r, row);
+            if (!gauss(jac, step, k)) break;
+            regular = true;
+            double t = 1, big = 0;
+            for (int tries = 0; ; tries++, t /= 2) {     // shorter steps until it gets closer
+                for (int i = 0; i < k; i++) q[i] = p[i] - t * step[i];
+                if (residuals_real(e, x, q, k, up) && (size_of(up, k) < err || tries == 25)) break;
+                if (tries == 25) { ok = false; break; }
+            }
+            if (!ok) break;
+            for (int i = 0; i < k; i++) big = fmax(big, fabs(q[i] - p[i]) / fmax(1, fabs(q[i])));
+            memcpy(p, q, row); memcpy(r, up, row);
+            if (big <= 1e-15) break;
+        }
+        for (int i = 0; i < k; i++) if (*x[i]->desc == 'n') x[i]->val.n = nearby_fraction(p[i]); else x[i]->val.r = p[i];
+        if (all_hold(e, k)) return 1;
+    }
+    if (!regular) return 0;
+    dn_fail("couldn't find values of %s that fit the bonds on lines %s%s", names_of(x, k), lines_of(e, k), exact ? "; if they aren't exact numbers, declare them as real" : "");
+}
+
+// Finds bonds that decide their variables only when taken together. Which bonds can fix which variables is a
+// matching problem; variables reachable from an unmatched one are still open (Dulmage-Mendelsohn).
+typedef struct { Bond **e; Cell **x; int ne, nx; int *of_bond, *of_var; bool *mark; } Block;
+static bool augment(Block *k, int b) {
+    for (int i = 0; i < k->e[b]->n; i++) {
+        int v = k->e[b]->vars[i]->slot;
+        if (v < 0 || k->mark[v]) continue;
+        k->mark[v] = true;
+        if (k->of_var[v] < 0 || augment(k, k->of_var[v])) { k->of_var[v] = b; k->of_bond[b] = v; return true; }
+    }
+    return false;
+}
+static void mark_open(Block *k, int v) {
+    if (k->mark[v]) return;
+    k->mark[v] = true;
+    for (int b = 0; b < k->ne; b++) for (int i = 0; i < k->e[b]->n; i++) if (k->e[b]->vars[i]->slot == v && k->of_bond[b] >= 0) mark_open(k, k->of_bond[b]);
+}
+enum { UNKNOWN, MOVABLE, DERIVED };   // which variables may be solved for
+static bool may_solve(const Cell *c, int mode, uint64_t s) {
+    if (c->constant) return false;
+    if (!c->known) return true;
+    return mode != UNKNOWN && c->fixed != s && !(mode == DERIVED && c->given);
+}
+static bool solve_block(Group g, uint64_t s, int mode, Bond *must) {
+    Block k = {.e = NEW(Bond *, g.nb), .x = NEW(Cell *, g.n)};
+    bool *in = dn_alloc((size_t)g.nb + 1, false);
+    for (int i = 0; i < g.n; i++) g.c[i]->slot = -1;
+    for (int b = 0; b < g.nb; b++) for (int i = 0; i < g.b[b]->n; i++) if (g.b[b]->vars[i]->constant) g.b[b]->vars[i]->slot = -1;
+    for (bool more = true; more;) {      // `must` and everything it touches, or all bonds
+        more = false;
+        for (int b = 0; b < g.nb; b++) {
+            Bond *q = g.b[b];
+            if (in[b] || q->r.kind != EQUAL || q->used == s || !q->r.resid) continue;
+            bool join = !must || q == must, fits = false;
+            for (int i = 0; i < q->n; i++) {
+                Cell *v = q->vars[i];
+                if (v->slot >= 0) join = true;
+                if (may_solve(v, mode, s)) { fits = true; if (*v->desc != 'n' && *v->desc != 'r') { fits = false; break; } }
+            }
+            if (!join || !fits) continue;
+            in[b] = more = true;
+            k.e[k.ne++] = q;
+            for (int i = 0; i < q->n; i++) { Cell *v = q->vars[i]; if (v->slot < 0 && may_solve(v, mode, s)) { v->slot = k.nx; k.x[k.nx++] = v; } }
+        }
+    }
+    if (!k.ne) return false;
+    k.of_bond = NEW(int, k.ne); k.of_var = NEW(int, k.nx); k.mark = NEW(bool, k.nx);
+    for (int i = 0; i < k.nx; i++) k.of_var[i] = -1;
+    for (int b = 0; b < k.ne; b++) { k.of_bond[b] = -1; memset(k.mark, 0, (size_t)k.nx); augment(&k, b); }
+    memset(k.mark, 0, (size_t)k.nx);
+    for (int i = 0; i < k.nx; i++) if (k.of_var[i] < 0) mark_open(&k, i);
+    if (must) for (int i = 0; i < must->n; i++) if (must->vars[i]->slot >= 0 && k.mark[must->vars[i]->slot]) return false;
+    Bond **e = NEW(Bond *, k.ne); Cell **x = NEW(Cell *, k.ne);
+    int n = 0; bool has = !must;
+    for (int b = 0; b < k.ne; b++) if (k.of_bond[b] >= 0 && !k.mark[k.of_bond[b]]) { e[n] = k.e[b]; x[n++] = k.x[k.of_bond[b]]; has |= k.e[b] == must; }
+    if (!n || (must && !has)) return false;
+    if (n == 1) { for (int i = 0; i < e[0]->n; i++) if (e[0]->vars[i] == x[0]) { solve_for(e[0], i, s); return true; } }
+    State *old = NEW(State, n);
+    for (int i = 0; i < n; i++) old[i] = state_of(x[i]);
+    int r = solve_exact(e, x, n);
+    if (r < 0) { for (int i = 0; i < n; i++) set_state(x[i], &old[i]); r = solve_newton(e, x, n); }
+    if (!r) { for (int i = 0; i < n; i++) set_state(x[i], &old[i]); return false; }
+    for (int i = 0; i < n; i++) { e[i]->used = s; worked_out(x[i], s, (Cause){.how = BY_BOND, .bond = e[i], .all = e, .n = n}); }
+    return true;
+}
+
+// ---------- settling: push changes through the group until every equation holds again ----------
+static bool leads(const Bond *b, uint64_t s) { return b->r.kind == EQUAL && b->used != s && b->r.lhs >= 0 && b->vars[b->r.lhs]->fixed != s; }
+// Of the bonds that would update the variable on their left, take one whose right side is final.
+static Bond *next_lead(Group g, Bond **l, int n, uint64_t s) {
+    for (int strict = 1; strict >= 0; strict--)
+        for (int i = 0; i < n; i++) {
+            bool ready = true;
+            for (int k = 0; k < l[i]->n && ready; k++) {
+                Cell *v = l[i]->vars[k];
+                if (k == l[i]->r.lhs || v->constant || v->fixed == s) continue;
+                for (int j = 0; j < (strict ? g.nb : n) && ready; j++) {
+                    Bond *o = strict ? g.b[j] : l[j];
+                    if (o != l[i] && leads(o, s) && o->vars[o->r.lhs] == v) ready = false;
+                }
+            }
+            if (ready) return l[i];
+        }
+    return l[0];
+}
 static void settle(Group g, uint64_t s) {
+    size_t mark = pool_used;
+    Bond **lead = TEMP(Bond *, g.nb);
     for (;;) {
-        bool progress = false;
-        Bond *stuck = NULL;
+        bool progress = false, pair = false;
+        Bond *stuck = NULL; int nl = 0;
         for (int i = 0; i < g.nb; i++) {
             Bond *b = g.b[i];
-            if (b->used == s) continue;
-            int unknown = 0, uk = -1, free = 0, fk = -1; bool touched = false;
+            if (b->r.kind != EQUAL || b->used == s) continue;
+            int unknown = 0, uk = -1, free = 0, fk = -1; bool touched = b->fresh == s;
             for (int k = 0; k < b->n; k++) {
                 Cell *v = b->vars[k];
                 if (v->constant) continue;
@@ -97,120 +374,283 @@ static void settle(Group g, uint64_t s) {
                 if (!v->known) { unknown++; uk = k; }
                 else if (v->fixed != s) { free++; fk = k; }
             }
-            if (!touched || unknown > 1) continue;
+            if (!touched) continue;
+            if (unknown > 1) { pair = true; continue; }
             if (unknown == 1) solve_for(b, uk, s);
-            else if (!free) { if (!b->check(b->vars)) dn_fail("this contradicts the bond on line %d (%s)", b->line, b->text); }
+            else if (!free) { if (!b->r.check(b->vars)) dn_fail("this contradicts the bond on line %d (%s)", b->r.line, b->r.text); b->used = s; }
             else if (free == 1) solve_for(b, fk, s);
-            else if (b->lhs >= 0 && b->vars[b->lhs]->fixed != s) solve_for(b, b->lhs, s);
+            else if (leads(b, s)) { lead[nl++] = b; continue; }
             else { stuck = b; continue; }
-            b->used = s;
             progress = true;
         }
         if (progress) continue;
-        if (stuck) {
-            const char *a = NULL;
-            for (int k = 0; k < stuck->n; k++) {
-                Cell *v = stuck->vars[k];
-                if (!v->constant && v->fixed != s) { a = v->name; break; }
-            }
-            dn_fail("more than one variable could change to satisfy the bond on line %d (%s).\n  Say what stays the same, for example: ... keeping %s", stuck->line, stuck->text, a);
+        if (nl) { Bond *b = next_lead(g, lead, nl, s); solve_for(b, b->r.lhs, s); continue; }
+        if (pair && solve_block(g, s, UNKNOWN, NULL)) continue;
+        if (!stuck) break;
+        // Several variables could change: first ask if the bonds leave only one answer, then keep what the program set itself.
+        if (stuck->r.check(stuck->vars)) { stuck->used = s; continue; }
+        if (solve_block(g, s, MOVABLE, stuck) || solve_block(g, s, DERIVED, stuck)) continue;
+        const char *a = NULL;
+        for (int k = 0; k < stuck->n && !a; k++) if (!stuck->vars[k]->constant && stuck->vars[k]->fixed != s) a = stuck->vars[k]->name;
+        dn_fail("more than one variable could change to satisfy the bond on line %d (%s).\n  Say what stays the same, for example: ... keeping %s", stuck->r.line, stuck->r.text, a);
+    }
+    for (int i = 0; i < g.nb; i++) {     // a variable may have changed again after its bond was used
+        Bond *b = g.b[i]; bool ready = b->r.kind == EQUAL && b->used == s;
+        for (int k = 0; k < b->n && ready; k++) ready = b->vars[k]->known;
+        if (ready && !b->r.check(b->vars)) dn_fail("this contradicts the bond on line %d (%s)", b->r.line, b->r.text);
+    }
+    pool_used = mark;
+}
+static Bond *broken_limit(Group g, uint64_t s) {
+    for (int i = 0; i < g.nb; i++) {
+        Bond *b = g.b[i];
+        if (b->r.kind != LIMIT) continue;
+        bool known = true, touched = b->fresh == s;
+        for (int k = 0; k < b->n; k++) { known &= b->vars[k]->known; touched |= b->vars[k]->changed == s; }
+        if (known && touched && !b->r.check(b->vars)) return b;
+    }
+    return NULL;
+}
+// A change to some cells: `hold` marks cells (by place in the group) that must stay the same.
+typedef struct { Cell **c; Slot *v; Cause *why; int n; bool given; const bool *hold; Bond *fresh; } Change;
+static uint64_t change(Group g, const Change *in) {
+    State *old = temp_states(g);
+    bool *hold = TEMP(bool, g.n);
+    if (in->hold) memcpy(hold, in->hold, (size_t)g.n);
+    int n = in->n;
+    Cell **c = TEMP(Cell *, n), *origin = NULL;
+    Slot *v = TEMP(Slot, n); Cause *why = TEMP(Cause, n), origin_why = {0};
+    if (n) { memcpy(c, in->c, 8 * (size_t)n); memcpy(v, in->v, sizeof(Slot) * (size_t)n); memcpy(why, in->why, sizeof(Cause) * (size_t)n); }
+    for (int round = 0;; round++) {
+        uint64_t s = ++stamp;
+        for (int i = 0; i < g.n; i++) if (hold[i]) g.c[i]->fixed = s;
+        if (in->fresh) in->fresh->fresh = s;
+        for (int i = 0; i < n; i++) {
+            c[i]->val = v[i]; c[i]->known = true; c[i]->given = in->given;
+            c[i]->fixed = c[i]->changed = s; c[i]->moved = tx; c[i]->why = why[i];
         }
-        return;
+        settle(g, s);
+        Bond *b = broken_limit(g, s);
+        if (!b) {
+            if (origin) { origin->why = origin_why; origin->given = in->given; }
+            return s;
+        }
+        // Too far. Work out how far this limit allows, and start again from there.
+        int k = -1, j = -1, moved = 0;
+        for (int i = 0; i < b->n; i++) {
+            if (b->vars[i]->constant || b->vars[i]->changed != s) continue;
+            moved++;
+            if (j < 0) k = i;
+            for (int q = 0; q < n && j < 0; q++) if (c[q] == b->vars[i]) { j = q; k = i; }
+        }
+        if (round == 60 || k < 0 || (j < 0 && (moved != 1 || n != 1)) || !b->r.solve[k]) dn_fail("this breaks the limit on line %d (%s)", b->r.line, b->r.text);
+        Cell *t = b->vars[k];
+        Cause through = t->why;
+        b->r.solve[k](b->vars);
+        if (!b->r.check(b->vars)) dn_fail("no value of %s fits the limit on line %d (%s)", t->name, b->r.line, b->r.text);
+        if (j >= 0) {
+            if (!why[j].limit) why[j].asked = v[j];
+            why[j].limit = b;
+        } else {   // the limit is further along the chain: put t on the limit and let the first variable follow it
+            if (!origin) { origin = c[0]; origin_why = why[0]; origin_why.asked = v[0]; }
+            origin_why.limit = b;
+            for (int i = 0; i < g.n; i++) if (g.c[i]->known && g.c[i]->changed != s) hold[i] = true;
+            j = 0; c[0] = t; why[0] = through;
+        }
+        v[j] = t->val;
+        restore(g, old);
+    }
+}
+// Try to make a wish come true without disturbing what is already decided.
+static bool grant(Group g, Bond *b, const bool *hold, uint64_t *s) {
+    State *old = temp_states(g);
+    Cell *t = b->vars[b->r.lhs];
+    const size_t mark = pool_used;
+    Trap tr;
+    if (TRAPPED(tr)) {
+        pool_used = mark;
+        restore(g, old);
+        *s = ++stamp;
+        for (int i = 0; i < g.n; i++) if (hold[i]) g.c[i]->fixed = *s;
+        return false;
+    }
+    if (!b->r.solve[b->r.lhs]) dn_fail("can't work it out");
+    Slot was = t->val, v;
+    b->r.solve[b->r.lhs](b->vars);
+    v = t->val; t->val = was;
+    Cause why = {.how = BY_WISH, .bond = b, .n = 1};
+    *s = change(g, &(Change){.c = &t, .v = &v, .why = &why, .n = 1, .hold = hold});
+    trap = tr.outer;
+    return true;
+}
+static void move(Group g, const Change *in) {
+    size_t mark = pool_used;
+    uint64_t s = change(g, in);
+    int nw = 0;
+    Bond **w = TEMP(Bond *, g.nb);
+    for (int i = 0; i < g.nb; i++) if (g.b[i]->r.kind == WISH) {   // earlier wishes matter more
+        int j = nw++;
+        for (; j && w[j - 1]->id > g.b[i]->id; j--) w[j] = w[j - 1];
+        w[j] = g.b[i];
+    }
+    for (int i = 0; i < nw; i++) {
+        Bond *b = w[i]; Cell *t = b->vars[b->r.lhs];
+        bool ready = true;
+        for (int k = 0; k < b->n; k++) ready &= b->vars[k]->known || b->vars[k] == t;
+        if (!ready) continue;
+        if (!t->known || (t->fixed != s && !b->r.check(b->vars))) {
+            bool *hold = TEMP(bool, g.n);
+            for (int k = 0; k < g.n; k++) hold[k] = g.c[k]->fixed == s;
+            grant(g, b, hold, &s);
+        }
+        if (t->known && b->r.check(b->vars)) for (int k = 0; k < b->n; k++) b->vars[k]->fixed = s;
+    }
+    pool_used = mark;
+}
+
+// ---------- memory ----------
+static void push_past(Cell *c, const State *own, Snapshot *snap) {
+    if (c->limit && c->npast >= 2 * c->limit) {   // drop the oldest half
+        memmove(c->past, c->past + (c->npast - c->limit), (size_t)c->limit * sizeof(Past));
+        c->npast = c->limit;
+        memset(c->past + c->npast, 0, (size_t)(c->cappast - c->npast) * sizeof(Past));
+    }
+    if (c->npast == c->cappast) {
+        c->cappast = c->cappast ? c->cappast * 2 : 8;
+        Past *p = NEW(Past, c->cappast);
+        if (c->npast) memcpy(p, c->past, (size_t)c->npast * sizeof(Past));
+        c->past = p;
+    }
+    c->past[c->npast++] = (Past){*own, snap, tx};
+}
+static void remember(Group g, State *old) {   // after a change: every remembered cell that moved keeps its old value
+    Snapshot *snap = NULL;
+    for (int i = 0; i < g.n; i++) {
+        if (!g.c[i]->remember || g.c[i]->moved != tx || !old[i].known) continue;
+        if (!snap) { snap = NEW(Snapshot, 1); *snap = (Snapshot){g.c, old, g.n}; }
+        push_past(g.c[i], &old[i], snap);
     }
 }
 void dn_cell_set(Cell *c, const Slot *v, Cell **keep, int nkeep) {
     tx++;
+    Cause why = {.how = BY_SET, .line = dn_line};
     if (!c->nbonds) {
-        if (c->remember && c->known) push_past(c, c->val, NULL);
-        c->val = *v; c->known = true;
+        if (c->remember && c->known) { State old = state_of(c); push_past(c, &old, NULL); }
+        c->val = *v; c->known = c->given = true; c->moved = tx; c->why = why;
         return;
     }
     Group g = group_of(c);
-    Snapshot *snap = NULL;
-    for (int i = 0; i < g.n && !snap; i++) if (g.c[i]->remember) {
-        snap = dn_alloc(sizeof *snap, true);
-        snap->cells = g.c; snap->n = g.n;
-        snap->vals = dn_alloc(sizeof(Slot) * (size_t)g.n, true);
-        snap->known = dn_alloc((size_t)g.n, false);
-        for (int k = 0; k < g.n; k++) { snap->vals[k] = g.c[k]->val; snap->known[k] = g.c[k]->known; }
-    }
-    uint64_t s = ++stamp;
-    c->val = *v; c->known = true;
-    c->fixed = c->changed = s;
-    for (int i = 0; i < nkeep; i++) keep[i]->fixed = s;
-    settle(g, s);
-    if (snap) for (int i = 0; i < g.n; i++)
-        if (g.c[i]->remember && g.c[i]->changed == s && snap->known[i]) push_past(g.c[i], snap->vals[i], snap);
+    State *old = save_states(g);
+    bool *hold = dn_alloc((size_t)g.n + 1, false);
+    for (int i = 0; i < g.n; i++) for (int k = 0; k < nkeep; k++) if (g.c[i] == keep[k]) hold[i] = true;
+    Slot val = *v;
+    move(g, &(Change){.c = &c, .v = &val, .why = &why, .n = 1, .given = true, .hold = hold});
+    remember(g, old);
 }
-void dn_rewind(Cell *c, int64_t steps) {
-    if (steps < 0) dn_fail("rewind can't go forward");
-    if (steps > c->npast) steps = c->npast;
-    if (c->limit && steps > c->limit) steps = c->limit;
-    if (!steps) return;
+static int64_t avail(const Cell *c) { return c->limit && c->npast > c->limit ? c->limit : c->npast; }
+static void rewind_one(Cell *c, int64_t steps) {
     Past p = c->past[c->npast - steps];
     c->npast -= steps;
-    c->val = p.own;
+    set_state(c, &p.own);
     if (!c->nbonds) return;
     Group g = group_of(c);
     uint64_t s = ++stamp;
     c->fixed = c->changed = s;
     if (p.snap) for (int i = 0; i < p.snap->n; i++) {
         Cell *k = p.snap->cells[i];
-        k->val = p.snap->vals[i]; k->known = p.snap->known[i];
+        set_state(k, &p.snap->old[i]);
         k->fixed = k->changed = s;
     }
     for (int i = 0; i < g.n; i++) while (g.c[i]->npast && g.c[i]->past[g.c[i]->npast - 1].tx >= p.tx) g.c[i]->npast--;
     settle(g, s);
 }
-static int64_t avail(Cell *c) { return c->limit && c->npast > c->limit ? c->limit : c->npast; }
+// Several variables go back to where each was `steps` changes ago; bonded ones may already have followed another.
+void dn_rewind(Cell **c, int n, int64_t steps) {
+    if (steps < 0) dn_fail("rewind can't go forward");
+    uint64_t *to = NEW(uint64_t, n);
+    for (int i = 0; i < n; i++) {
+        int64_t k = steps < avail(c[i]) ? steps : avail(c[i]);
+        to[i] = k ? c[i]->past[c[i]->npast - k].tx : UINT64_MAX;
+    }
+    for (int i = 0; i < n; i++) {
+        int64_t k = 0;
+        while (k < c[i]->npast && c[i]->past[c[i]->npast - 1 - k].tx >= to[i]) k++;
+        if (k) rewind_one(c[i], k);
+    }
+}
 Slot *dn_before(Cell *c, int64_t n) {
     if (n == 0 && c->known) return &c->val;
     if (n < 0 || n > avail(c)) dn_fail("%s doesn't remember that far back (it has %ld earlier values)", c->name, avail(c));
-    return &c->past[c->npast - n].own;
+    return &c->past[c->npast - n].own.val;
 }
 int64_t dn_changes(Cell *c) { return avail(c); }
-List *dn_list(int64_t len, const char *desc);
 List *dn_history(Cell *c, const char *desc) {
-    int64_t n = avail(c), es = *desc == 'n' || *desc == 'v' || *desc == 'c' ? 16 : 8;
+    int64_t n = avail(c), es = (int64_t)stride(*desc);
     List *l = dn_list(n + c->known, desc);
-    for (int64_t i = 0; i < n; i++) memcpy(l->data + i * es, &c->past[c->npast - n + i].own, (size_t)es);
+    for (int64_t i = 0; i < n; i++) memcpy(l->data + i * es, &c->past[c->npast - n + i].own.val, (size_t)es);
     if (c->known) memcpy(l->data + n * es, &c->val, (size_t)es);
     return l;
 }
-void dn_bond(Cell **vars, int n, void (**solve)(Cell **), bool (*check)(Cell **), int lhs, int line, const char *text) {
-    Bond *b = dn_alloc(sizeof *b, true);
-    b->vars = dn_alloc(8 * (size_t)n, true);
+
+// ---------- creating bonds ----------
+static void enforce(Group g, Bond *b) {   // a new bond: make it true, or fail
+    int unknown = 0, uk = -1, vars = 0, only = -1;
+    for (int i = 0; i < b->n; i++) {
+        Cell *c = b->vars[i];
+        if (c->constant) continue;
+        vars++; only = i;
+        if (!c->known) { unknown++; uk = i; }
+    }
+    if (b->r.kind == RATE || !vars) return;
+    bool *hold = dn_alloc((size_t)g.n + 1, false);
+    Change ch = {.hold = hold, .fresh = b};
+    int k = -1;
+    if (b->r.kind == EQUAL) {
+        if (!unknown && b->r.check(b->vars)) return;
+        k = unknown == 1 ? uk : unknown ? -1 : b->r.lhs;
+        if (!unknown && k < 0) dn_fail("the current values don't satisfy this bond (%s)", b->r.text);
+    } else if (b->r.kind == LIMIT) {
+        if (unknown || b->r.check(b->vars)) return;
+        k = vars == 1 ? only : b->r.lhs;
+        if (k < 0 || !b->r.solve[k]) dn_fail("the current values are outside this limit (%s)", b->r.text);
+        Cell *t = b->vars[k];
+        Slot was = t->val, v;
+        b->r.solve[k](b->vars);
+        v = t->val; t->val = was;
+        Cause why = {.how = BY_LIMIT, .bond = b, .n = 1};
+        ch.c = &t; ch.v = &v; ch.why = &why; ch.n = 1;
+        move(g, &ch);
+        return;
+    }
+    if (b->r.kind == EQUAL) for (int i = 0; i < g.n; i++) for (int j = 0; j < b->n; j++) if (b->vars[j] == g.c[i] && j != k && g.c[i]->known) hold[i] = true;
+    move(g, &ch);
+}
+void dn_bond(Cell **vars, int n, void (**solve)(Cell **), bool (*check)(Cell **), void (*resid)(Cell **, Slot *), int kind, int rkind, int lhs, int line, const char *text) {
+    Bond *b = NEW(Bond, 1);
+    b->vars = NEW(Cell *, n);
+    Cell *some = NULL;
     for (int i = 0; i < n; i++) {
         Cell *c = b->vars[i] = vars[i];
         if (c->constant) {   // copy constants: the bond outlives the statement
-            b->vars[i] = dn_alloc(sizeof(Cell), true);
+            b->vars[i] = NEW(Cell, 1);
             *b->vars[i] = *c;
             continue;
         }
+        some = c;
         if (c->nbonds == c->capbonds) {
             c->capbonds = c->capbonds ? c->capbonds * 2 : 4;
-            Bond **t = dn_alloc(8 * (size_t)c->capbonds, true);
+            Bond **t = NEW(Bond *, c->capbonds);
             if (c->nbonds) memcpy(t, c->bonds, 8 * (size_t)c->nbonds);
             c->bonds = t;
         }
         c->bonds[c->nbonds++] = b;
     }
-    b->solve = solve; b->check = check; b->n = n; b->lhs = lhs; b->line = line; b->text = text;
-    int unknown = 0, uk = -1, first = -1;
-    for (int i = 0; i < n; i++) {
-        Cell *c = b->vars[i];
-        if (c->constant) continue;
-        if (first < 0) first = i;
-        if (!c->known) { unknown++; uk = i; }
-    }
-    if (first < 0 || unknown > 1) return;
-    int k = unknown ? uk : lhs;
-    if (!unknown && b->check(b->vars)) return;
-    if (k < 0) dn_fail("the current values don't satisfy this bond (%s)", text);
-    uint64_t s = ++stamp;
-    for (int i = 0; i < n; i++) if (!b->vars[i]->constant && i != k) b->vars[i]->fixed = s;
-    solve_for(b, k, s);
-    b->used = s;
-    settle(group_of(b->vars[k]), s);
+    b->r = (Rule){solve, check, resid, kind, (char)rkind, lhs, line, text};
+    b->n = n; b->id = ++bond_id;
+    if (!some) return;
+    tx++;
+    Group g = group_of(some);
+    State *old = save_states(g);
+    enforce(g, b);
+    remember(g, old);
 }
-void dn_const_cell(Cell *c, const Slot *v) { memset(c, 0, sizeof *c); c->val = *v; c->known = c->constant = true; }

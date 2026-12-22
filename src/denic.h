@@ -51,13 +51,14 @@ struct Expr {
 typedef struct TypeRef { Pos pos; char *name; struct TypeRef *elem, *key; } TypeRef;
 typedef enum { S_VAR, S_LET, S_BOND, S_SET, S_IF, S_WHILE, S_FOR, S_REPEAT, S_RETURN, S_BREAK, S_CONTINUE, S_REWIND, S_EXPR, S_BLOCK, S_MATCH } StmtKind;
 typedef struct Stmt Stmt;
+typedef enum { BOND_EQUAL } BondKind;   // runtime/bond.c uses the same numbers
 struct Stmt {
     StmtKind kind;
     Pos pos;
     char **names; Pos *npos; int n;   // var names, or `keeping` names
     TypeRef *type;
     bool remember; long limit;
-    int op;                           // compound assignment operator, or 0
+    int op;                           // compound assignment operator, or 0; S_BOND: BondKind
     Expr *a, *b;
     Stmt *body, *other;
     Stmt **list; int nlist;           // S_BLOCK; S_MATCH: list[i] is the body of arms[i]

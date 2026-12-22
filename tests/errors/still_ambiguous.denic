@@ -1,0 +1,8 @@
+var s, a, b, c: num
+bond s == a + b + c
+a = 1
+b = 2
+c = 3
+print(s)
+s = 10 keeping a
+print(s)

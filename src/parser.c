@@ -286,6 +286,28 @@ static Stmt *if_stmt(void) {
     else t = k;
     return s;
 }
+static char *source_from(Token *first) {   // the rest of the line, for messages
+    Token *last = t - 1;
+    const char *q = sources[first->pos.file].text; int l = 1;
+    while (l < first->pos.line) if (*q++ == '\n') l++;
+    q += first->pos.col - 1;
+    size_t len = strcspn(q, "\n;");
+    if (last->pos.line == first->pos.line) len = (size_t)(last->pos.col - first->pos.col) + strlen(last->s) + (size_t)last->primes;
+    while (len && (q[len - 1] == ' ' || q[len - 1] == '\r' || q[len - 1] == '\t')) len--;
+    return fmt_str("%.*s", (int)len, q);
+}
+static Stmt *bond(void) {
+    Pos start = t[-1].pos, p = t->pos;
+    Token *first = t;
+    Expr *e = expr();
+    char *text = source_from(first);
+    if (e->kind == E_BIN && e->op == OP_EQ) {
+        Stmt *s = new_stmt(S_BOND);
+        s->pos = start; s->op = BOND_EQUAL; s->a = e->a; s->b = e->b; s->text = text;
+        return s;
+    }
+    error_at(p, "a bond is an equation, for example: bond f == c * 9/5 + 32");
+}
 static Stmt *stmt(void) {
     Stmt *s = new_stmt(S_EXPR);
     if (is("remember") || is("var")) {
@@ -308,21 +330,7 @@ static Stmt *stmt(void) {
         if (accept(":")) s->type = type();
         expect("="); skip_nl(); s->a = expr();
     } else if (accept("bond")) {
-        s->kind = S_BOND;
-        Pos p = t->pos;
-        Token *first = t;
-        Expr *e = expr();
-        if (e->kind != E_BIN || e->op != OP_EQ) error_at(p, "a bond is an equation, for example: bond f == c * 9/5 + 32");
-        s->a = e->a; s->b = e->b;
-        // keep the source text for messages
-        const char *q = sources[p.file].text; int l = 1;
-        while (l < first->pos.line) if (*q++ == '\n') l++;
-        q += first->pos.col - 1;
-        size_t len = strcspn(q, "\n;");
-        const char *cm = strstr(q, "//");
-        if (cm && (size_t)(cm - q) < len) len = (size_t)(cm - q);
-        while (len && (q[len - 1] == ' ' || q[len - 1] == '\r' || q[len - 1] == '\t')) len--;
-        s->text = fmt_str("%.*s", (int)len, q);
+        s = bond();
     } else if (is("if")) return if_stmt();
     else if (accept("while")) { s->kind = S_WHILE; s->a = expr(); s->body = block(); return s; }
     else if (accept("for")) { s->kind = S_FOR; names(s); expect("in"); s->a = expr(); s->body = block(); return s; }

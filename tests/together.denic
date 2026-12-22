@@ -1,0 +1,44 @@
+var x, y: num
+bond x + y == 10
+bond x - y == 2
+print(x, y)
+var s, d, p, q: num
+bond p + q == s
+bond p - q == d
+s = 10
+d = 2
+print(p, q)
+s = 20
+print(p, q, d)
+d = 4
+print(p, q)
+var a, b, c: num
+bond a + b + c == 6
+bond a - b == 1
+bond 2a + 3c == 13
+print(a, b, c)
+var u, v: real
+bond u^2 + v^2 == 25
+bond u == v + 1
+print(u, v)
+var m, n: num
+bond m * n == 12
+bond m + n == 7
+print(m, n)
+var g, h: num          // these don't decide g and h, so they stay open
+bond g + h == 1
+bond 2g + 2h == 2
+g = 5
+print(h)
+var t, x1, x2: num     // t first changes x1, then what depends on it
+bond x2 == t * x1
+bond x1 == t * 2
+t = 3
+print(x1, x2)
+var i1, o, k: num
+bond k == i1 * 2
+bond o == i1 * k
+i1 = 3
+print(o)
+i1 = 4
+print(o)

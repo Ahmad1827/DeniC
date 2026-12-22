@@ -1356,11 +1356,15 @@ static void compile_bond(Stmt *s, Sym **v, int n, V out[9]) {
     V *solve = xalloc(sizeof(V) * (size_t)n);
     for (int i = 0; i < n; i++) {
         solve[i] = NULL;
-        if (v[i]->kind == Y_CELL) {
+        if (v[i]->kind == Y_CELL && (s->op != BOND_WISH || i == lhs)) {
             solve[i] = solver(s, v, n, i, 0);
             if (!solve[i]) solve[i] = solver(s, v, n, i, 1);
         }
         if (!solve[i]) solve[i] = LLVMConstNull(ptr);
+    }
+    if (s->op == BOND_WISH) {
+        if (lhs < 0 || v[lhs]->kind != Y_CELL) error_at(s->a->pos, "%s must be a variable declared with var", s->a->s);
+        if (LLVMIsNull(solve[lhs])) error_at(s->pos, "I can't work out %s from this wish", s->a->s);
     }
     V table = LLVMAddGlobal(M, LLVMArrayType2(ptr, (unsigned)n), "solvers");
     LLVMSetInitializer(table, LLVMConstArray2(ptr, solve, (unsigned)n));

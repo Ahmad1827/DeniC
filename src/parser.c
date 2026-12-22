@@ -286,6 +286,11 @@ static Stmt *if_stmt(void) {
     else t = k;
     return s;
 }
+// These words only mean something special at the start of a statement, so they still work as names.
+static bool word(const char *s) {
+    if (t->kind != T_ID || strcmp(t->s, s)) return false;
+    return t[1].kind == T_ID;
+}
 static char *source_from(Token *first) {   // the rest of the line, for messages
     Token *last = t - 1;
     const char *q = sources[first->pos.file].text; int l = 1;
@@ -301,14 +306,16 @@ static Stmt *bond_part(Pos p, BondKind k, Expr *a, Expr *b, char *text) {
     s->pos = p; s->op = (int)k; s->a = a; s->b = b; s->text = text;
     return s;
 }
-static Stmt *bond(void) {
+static Stmt *bond(bool wish) {   // after the word `bond` or `wish`
     Pos start = t[-1].pos, p = t->pos;
     Token *first = t;
     Expr *e = expr();
     char *text = source_from(first);
     if (e->kind == E_BIN && e->op == OP_EQ) {
-        return bond_part(start, BOND_EQUAL, e->a, e->b, text);
+        if (wish && (e->a->kind != E_ID || e->a->primes)) error_at(p, "a wish is about one variable, for example: wish x == target");
+        return bond_part(start, wish ? BOND_WISH : BOND_EQUAL, e->a, e->b, text);
     }
+    if (wish) error_at(p, "a wish is an equation for one variable, for example: wish x == target");
     Stmt *head = NULL, **end = &head;
     int n = e->kind == E_CHAIN ? e->n - 1 : e->kind == E_BIN && e->op >= OP_LT && e->op <= OP_GE ? 1 : 0;
     if (!n) error_at(p, "a bond is an equation or a limit, for example: bond f == c * 9/5 + 32, or bond 0 <= x <= 10");
@@ -342,8 +349,10 @@ static Stmt *stmt(void) {
         if (s->n > 1) error_at(s->npos[1], "let defines one name at a time");
         if (accept(":")) s->type = type();
         expect("="); skip_nl(); s->a = expr();
-    } else if (accept("bond")) {
-        s = bond();
+    } else if (is("bond") || word("wish")) {
+        bool wish = !is("bond");
+        t++;
+        s = bond(wish);
     } else if (is("if")) return if_stmt();
     else if (accept("while")) { s->kind = S_WHILE; s->a = expr(); s->body = block(); return s; }
     else if (accept("for")) { s->kind = S_FOR; names(s); expect("in"); s->a = expr(); s->body = block(); return s; }

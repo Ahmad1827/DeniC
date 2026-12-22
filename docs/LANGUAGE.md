@@ -137,6 +137,10 @@ Linear systems of `num` are solved exactly. Others use Newton's method; `num` an
 
 `bond 0 <= x <= 800` always holds. A change that would break it goes only as far as the limit allows, and this works through other bonds too: with `bond V == I * R` and `bond V <= 10`, setting `I = 100` stops at the `I` where `V` is 10. Limits use `<=` and `>=`, between numbers.
 
+### Wishes
+
+`wish x == target` moves `x` to the target when it can, and as close as limits allow. A wish only changes its own variable and what follows from it. Everything else comes first: bonds, limits, and setting `x` yourself, which lasts until something the wish is connected to changes. Earlier wishes matter more. For a variable without a value, a wish is a default.
+
 ## Memory
 
 ```

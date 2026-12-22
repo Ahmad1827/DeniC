@@ -1,0 +1,52 @@
+var side = 3
+var area: num
+bond area == side^2
+var log = [1]
+var n = 0
+fn bump() { n += 1 }
+imagine {
+    side = 50
+    log.push(2)
+    bump()
+    print(area, log, n)
+}
+print(side, area, log, n)
+imagine { side = 4  
+ keep }
+print(area)
+imagine { area = -4 } else { print("impossible") }
+print(side, area)
+fn score(d: num) -> num {
+    var best = 0
+    imagine { side += d; best = area; return area }
+    return best
+}
+print(score(6), side)
+for i in 1..5 { imagine { side = i; if i == 3 { keep; break }
+  if i == 2 { continue } } }
+print(side)
+imagine { stop("no") } else { print("caught") }
+remember var r = 1
+r = 2
+imagine { rewind r
+ r = 9
+ print(r.history) }
+print(r.history)
+divide bad(a: [num]) -> num { one x => if x == 700 then 1 / (x - 700) else x
+ two l, r => l + r }
+imagine { print(bad(1..5000)) } else { print("halves failed") }
+let flow_ = 1
+var why = 2
+print(why, flow_)
+// GC stress with imagine and bonds
+remember 50 var x: real = 1
+var y2: real
+bond y2 == x^2 + 1
+var words_ = [""]
+var bad = 0
+for i in 1..20000 {
+    let words = ["w{i}", "z{i}"]
+    imagine { x = i; words_.push("n{i}"); if i % 2 == 0 { stop("x") } } else { bad += 1; if words[1] != "z{i}" { print("CORRUPT") } }
+    x += 0.001
+}
+print(bad, words_.len, round(x), x.changes)

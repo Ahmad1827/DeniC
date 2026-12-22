@@ -179,6 +179,25 @@ f = 212, from f == c * 9/5 + 32 (line 2)
 
 It also tells when a limit stopped a change, and for remembered variables what the value was before.
 
+## Imagine
+
+```
+imagine {
+    x = 50
+    print(area)             // as if x were 50
+}                           // and everything is as it was
+```
+
+All variables come back, including lists, memory and time. Printing, drawing, files and `random` can't be undone. `keep` inside the block makes its changes stay. `return`, `break` and `continue` work, and leave the imagined future behind.
+
+With `else`, anything that would stop the program ends the imagined future instead:
+
+```
+imagine { area = -4; keep } else { print("impossible") }
+```
+
+`flow`, `why`, `wish`, `imagine` and `keep` are only special at the start of a statement, so they still work as names.
+
 ## Memory
 
 ```
@@ -203,7 +222,7 @@ divide biggest(a: [num]) -> num {
 }
 ```
 
-`none` handles an empty list and is optional. A case can also be a block: `two l, r => { ... return x }`. Lists of 512 or more items are split across CPU cores, so the cases can't print, read input, use `random`, change shared variables, or use `flow` or bonds other than those inside structs.
+`none` handles an empty list and is optional. A case can also be a block: `two l, r => { ... return x }`. Lists of 512 or more items are split across CPU cores, so the cases can't print, read input, use `random`, change shared variables, or use `imagine`, `flow`, or bonds other than those inside structs.
 
 ## Built-in functions
 

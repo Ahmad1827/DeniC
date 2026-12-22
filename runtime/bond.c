@@ -21,7 +21,7 @@ struct Cell {
     const char *name, *desc;
     Bond **bonds;
     Past *past;
-    int64_t npast, cappast, limit;
+    int64_t npast, cappast, limit, shared;   // shared: an imagined future comes back to this many entries of `past`
     uint64_t seen, fixed, changed, moved;
     Cause why;
 };
@@ -510,6 +510,11 @@ static void move(Group g, const Change *in) {
 
 // ---------- memory ----------
 static void push_past(Cell *c, const State *own, Snapshot *snap) {
+    if (c->npast < c->shared || (c->shared && c->limit && c->npast >= 2 * c->limit)) {   // don't overwrite those entries
+        Past *p = NEW(Past, c->cappast);
+        if (c->npast) memcpy(p, c->past, (size_t)c->npast * sizeof(Past));
+        c->past = p; c->shared = 0;
+    }
     if (c->limit && c->npast >= 2 * c->limit) {   // drop the oldest half
         memmove(c->past, c->past + (c->npast - c->limit), (size_t)c->limit * sizeof(Past));
         c->npast = c->limit;
@@ -854,3 +859,39 @@ void dn_why(Cell *c) {
     else if (p->why.bond) printf(", from %s (line %d)", p->why.bond->r.text, p->why.bond->r.line);
     putchar('\n');
 }
+
+// ---------- imagine: try a future, then come back ----------
+typedef struct { void *addr; Cell *cell; const char *desc; Slot val; } Kept;
+typedef struct { Trap t; bool keep, catches; int n; size_t pool; Kept k[]; } Future;   // the trap comes first: codegen calls setjmp on it
+_Static_assert(offsetof(Trap, j) == 0, "codegen calls setjmp on a Future");
+Future *dn_imagine(int n, bool catches) {
+    Future *f = dn_alloc(sizeof(Future) + sizeof(Kept) * (size_t)n, true);
+    f->catches = catches; f->pool = pool_used;
+    return f;
+}
+static size_t width(char k) { return k == 'b' ? 1 : stride(k); }
+void dn_imagine_var(Future *f, void *addr, const char *desc) {
+    Kept *k = &f->k[f->n++];
+    *k = (Kept){.addr = addr, .desc = desc};
+    memcpy(&k->val, addr, width(*desc));
+    if (is_ref(*desc) && k->val.l) k->val.l = dn_copy(k->val.l, desc);
+}
+void dn_imagine_cell(Future *f, Cell *c) {
+    Kept *k = &f->k[f->n++];
+    *k = (Kept){.addr = c, .cell = NEW(Cell, 1)};
+    if (c->npast > c->shared) c->shared = c->npast;
+    *k->cell = *c;
+}
+void dn_imagine_go(Future *f) { if (f->catches) { f->t.outer = trap; trap = &f->t; } }
+void dn_imagine_undo(Future *f) {
+    pool_used = f->pool;
+    for (int i = 0; i < f->n; i++) {
+        if (f->k[i].cell) *(Cell *)f->k[i].addr = *f->k[i].cell;
+        else memcpy(f->k[i].addr, &f->k[i].val, width(*f->k[i].desc));
+    }
+}
+void dn_imagine_end(Future *f) {
+    if (f->catches) trap = f->t.outer;
+    if (!f->keep) dn_imagine_undo(f);
+}
+void dn_keep(Future *f) { f->keep = true; }

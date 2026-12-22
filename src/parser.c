@@ -290,6 +290,8 @@ static Stmt *if_stmt(void) {
 static bool word(const char *s) {
     if (t->kind != T_ID || strcmp(t->s, s)) return false;
     Token *k = t + 1;
+    if (!strcmp(s, "imagine")) { while (k->kind == T_NL) k++; return k->kind == T_OP && !strcmp(k->s, "{"); }
+    if (!strcmp(s, "keep")) return k->kind == T_NL || (k->kind == T_OP && !strcmp(k->s, "}"));
     if (k->kind == T_ID) return true;
     return !strcmp(s, "flow") && (k->kind == T_NUM || (k->kind == T_OP && (!strcmp(k->s, "-") || (!strcmp(k->s, "(") && !k->tight))));
 }
@@ -364,6 +366,15 @@ static Stmt *stmt(void) {
     else if (accept("continue")) s->kind = S_CONTINUE;
     else if (word("flow")) { s->kind = S_FLOW; t++; s->a = expr(); }
     else if (word("why")) { s->kind = S_WHY; t++; names(s); }
+    else if (word("keep")) { s->kind = S_KEEP; t++; }
+    else if (word("imagine")) {
+        s->kind = S_IMAGINE; t++;
+        s->body = block();
+        Token *k = t;
+        skip_nl();
+        if (accept("else")) s->other = block(); else t = k;
+        return s;
+    }
     else if (accept("rewind")) { s->kind = S_REWIND; names(s); if (accept("by")) s->a = expr(); }
     else if (is("match")) {
         s->kind = S_MATCH; t++;

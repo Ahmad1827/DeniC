@@ -73,6 +73,7 @@ typedef struct NameList { const char *name; struct NameList *next; } NameList;
 typedef struct {
     V fn; Type *ret; Sym *scope; int block; bool top, lines; Pos pos;
     BB brk, cont; NameList *bonded; BB at;
+    struct Imagined *imagined, *outside;   // the innermost `imagine`, and the one around the current loop
 } Ctx;
 static Ctx cx;
 static Sym *globals;
@@ -1469,7 +1470,7 @@ static void register_bonds(TypeDef *d, int id) {    // bonds inside a struct: th
     }
 }
 
-// ---------- time and reasons ----------
+// ---------- time, reasons and imagined futures ----------
 static void gen_flow(Stmt *s) {
     V dt = as(s->a, &REAL);
     int n = 0;
@@ -1489,6 +1490,73 @@ static void gen_why(Stmt *s) {
         RT("dn_why", y->v);
     }
 }
+typedef struct Imagined { V future; struct Imagined *outer; } Imagined;
+static void leave_futures(Imagined *until) { for (Imagined *f = cx.imagined; f != until; f = f->outer) RT("dn_imagine_end", f->future); }
+// Names the block may change, and whether it calls functions that may change any global.
+static void changed_in(Expr *e, NameList **l, bool *calls) {
+    if (!e) return;
+    if (e->kind == E_CALL) {
+        if (e->a->kind == E_FIELD && (!strcmp(e->a->s, "push") || !strcmp(e->a->s, "pop") || !strcmp(e->a->s, "remove"))) {
+            Expr *r = e->a->a;
+            while (r->kind == E_INDEX || r->kind == E_FIELD) r = r->a;
+            if (r->kind == E_ID) collect_ids(r, l);
+        } else if (e->a->s) { Func *f = find_func(e->a->s); *calls |= f && f->kind == F_FN; }
+        for (int i = 0; i < e->n; i++) if (e->args[i]->kind == E_ID) { Func *f = find_func(e->args[i]->s); *calls |= f && f->kind == F_FN; }
+    }
+    changed_in(e->a, l, calls); changed_in(e->b, l, calls); changed_in(e->c, l, calls);
+    for (int i = 0; i < e->n; i++) changed_in(e->args[i], l, calls);
+}
+static void changed_by(Stmt *s, NameList **l, bool *calls) {
+    if (!s) return;
+    if (s->kind == S_SET) { Expr *r = s->a; while (r->kind == E_INDEX || r->kind == E_FIELD) r = r->a; if (r->kind == E_ID) collect_ids(r, l); }
+    changed_in(s->a, l, calls); changed_in(s->b, l, calls);
+    changed_by(s->body, l, calls); changed_by(s->other, l, calls);
+    for (int i = 0; i < s->nlist; i++) changed_by(s->list[i], l, calls);
+}
+static void gen_block(Stmt *b);
+static void gen_imagine(Stmt *s) {
+    NameList *names = NULL; bool calls = false;
+    changed_by(s->body, &names, &calls);
+    Sym *from[] = {cx.scope, globals}, **save = NULL;
+    int n = 0;
+    for (int round = 0; round < 2; round++) {
+        if (round) save = xalloc(sizeof(Sym *) * (size_t)n);
+        n = 0;
+        for (int i = 0; i < 2; i++) for (Sym *y = from[i]; y; y = y->next) {
+            // a change to one bonded variable can reach others, so all of those are kept
+            if (y->kind == Y_VALUE || y->constant || (y->kind == Y_MEM && !(i && calls) && !in_list(names, y->name))) continue;
+            if (round) save[n] = y;
+            n++;
+        }
+    }
+    V f = RT("dn_imagine", ci32(n), cb(s->other != NULL));
+    for (int i = 0; i < n; i++) if (save[i]->kind == Y_CELL) RT("dn_imagine_cell", f, save[i]->v); else RT("dn_imagine_var", f, save[i]->v, cstr(save[i]->t->desc));
+    RT("dn_imagine_go", f);
+    BB failed = NULL, end = block("back");
+    if (s->other) {
+        LT ft = LLVMFunctionType(i32, &ptr, 1, false);
+        V sj = LLVMGetNamedFunction(M, "_setjmp");
+        if (!sj) sj = LLVMAddFunction(M, "_setjmp", ft);
+        LLVMAttributeRef twice = LLVMCreateEnumAttribute(C, LLVMGetEnumAttributeKindForName("returns_twice", 13), 0);
+        LLVMAddAttributeAtIndex(sj, (LLVMAttributeIndex)LLVMAttributeFunctionIndex, twice);
+        V r = LLVMBuildCall2(B, LLVMGlobalGetValueType(sj), sj, &f, 1, "");
+        LLVMAddCallSiteAttribute(r, (LLVMAttributeIndex)LLVMAttributeFunctionIndex, twice);
+        // Keep rbp out of use for values: setjmp stores it scrambled, where the garbage collector can't see it.
+        LLVMAddTargetDependentFunctionAttr(cx.fn, "frame-pointer", "all");
+        BB body = block("imagine"); failed = block("failed");
+        LLVMBuildCondBr(B, LLVMBuildICmp(B, LLVMIntEQ, r, ci32(0), ""), body, failed);
+        at(body);
+    }
+    Imagined im = {f, cx.imagined};
+    cx.imagined = &im;
+    gen_block(s->body);
+    cx.imagined = im.outer;
+    RT("dn_imagine_end", f);
+    LLVMBuildBr(B, end);
+    if (failed) { at(failed); RT("dn_imagine_undo", f); gen_block(s->other); LLVMBuildBr(B, end); }
+    at(end);
+}
+
 // ---------- statements ----------
 static void gen_stmt(Stmt *s);
 static void gen_block(Stmt *b) {
@@ -1574,13 +1642,14 @@ static void gen_for(Stmt *s) {
     LLVMBuildCondBr(B, LLVMBuildICmp(B, LLVMIntSLT, iv, hi, ""), body, end);
     at(body);
     Sym *scope = cx.scope; int old = cx.block; BB ob = cx.brk, oc = cx.cont;
-    cx.block = next_block++; cx.brk = end; cx.cont = next;
+    Imagined *oi = cx.outside;
+    cx.block = next_block++; cx.brk = end; cx.cont = next; cx.outside = cx.imagined;
     V x;
     if (range) x = int_num(iv);
     else { V o = LLVMBuildMul(B, iv, ci(stride(l.t->elem)), ""); x = load(l.t->elem->ll, LLVMBuildGEP2(B, i8, data, &o, 1, "")); }
     declare(s->names[0], range ? &NUM : l.t->elem, Y_VALUE, x, true, s->npos[0]);
     gen_block(s->body);
-    cx.scope = scope; cx.block = old; cx.brk = ob; cx.cont = oc;
+    cx.scope = scope; cx.block = old; cx.brk = ob; cx.cont = oc; cx.outside = oi;
     LLVMBuildBr(B, next); at(next);
     LLVMBuildStore(B, LLVMBuildAdd(B, load(i64, i), ci(1), ""), i);
     LLVMBuildBr(B, loop);
@@ -1603,6 +1672,11 @@ static void gen_stmt(Stmt *s) {
         case S_BOND: for (; s; s = s->other) gen_bond(s); break;
         case S_FLOW: gen_flow(s); break;
         case S_WHY: gen_why(s); break;
+        case S_IMAGINE: gen_imagine(s); break;
+        case S_KEEP:
+            if (!cx.imagined) error_at(s->pos, "keep only works inside imagine");
+            RT("dn_keep", cx.imagined->future);
+            break;
         case S_SET: gen_set(s); break;
         case S_IF: {
             V c = as(s->a, &BOOL);
@@ -1617,32 +1691,36 @@ static void gen_stmt(Stmt *s) {
         }
         case S_WHILE: case S_REPEAT: {
             BB test = block("test"), body = block("loop"), end = block("end"), ob = cx.brk, oc = cx.cont;
+            Imagined *oi = cx.outside;
             LLVMBuildBr(B, s->kind == S_WHILE ? test : body);
             if (s->kind == S_WHILE) { at(test); set_line(s->pos); V c = as(s->a, &BOOL); LLVMBuildCondBr(B, c, body, end); }
             at(body);
-            cx.brk = end; cx.cont = test;
+            cx.brk = end; cx.cont = test; cx.outside = cx.imagined;
             Sym *scope = cx.scope; int old = cx.block;
             cx.block = next_block++;
             for (int i = 0; i < s->body->nlist; i++) gen_stmt(s->body->list[i]);
             LLVMBuildBr(B, test);
             if (s->kind == S_REPEAT) { at(test); V c = as(s->a, &BOOL); LLVMBuildCondBr(B, c, end, body); }
-            cx.scope = scope; cx.block = old; cx.brk = ob; cx.cont = oc;
+            cx.scope = scope; cx.block = old; cx.brk = ob; cx.cont = oc; cx.outside = oi;
             at(end);
             break;
         }
         case S_FOR: gen_for(s); break;
         case S_RETURN: {
             if (cx.top) error_at(s->pos, "return only works inside a function");
-            if (cx.ret->k == K_NONE) { if (s->a) error_at(s->a->pos, "this function doesn't return anything; add -> type after its parameters"); LLVMBuildRetVoid(B); }
+            if (cx.ret->k == K_NONE) { if (s->a) error_at(s->a->pos, "this function doesn't return anything; add -> type after its parameters"); leave_futures(NULL); LLVMBuildRetVoid(B); }
             else {
                 if (!s->a) error_at(s->pos, "this function must return %s", cx.ret->name);
-                LLVMBuildRet(B, own(as(s->a, cx.ret), cx.ret, s->a));
+                V r = own(as(s->a, cx.ret), cx.ret, s->a);
+                leave_futures(NULL);
+                LLVMBuildRet(B, r);
             }
             at(block("dead"));
             break;
         }
         case S_BREAK: case S_CONTINUE:
             if (!cx.brk) error_at(s->pos, "%s only works inside a loop", s->kind == S_BREAK ? "break" : "continue");
+            leave_futures(cx.outside);
             LLVMBuildBr(B, s->kind == S_BREAK ? cx.brk : cx.cont);
             at(block("dead"));
             break;
@@ -1700,7 +1778,7 @@ static void local_names(Stmt *s, NameList **l) {
 static bool changes_local(Expr *e, NameList *l) { while (e->kind == E_INDEX || e->kind == E_FIELD) e = e->a; return e->kind != E_ID || in_list(l, e->s); }
 static bool pure_stmt(Stmt *s, NameList *l) {
     if (!s) return true;
-    if (s->kind == S_BOND || s->kind == S_REWIND || s->kind == S_FLOW || s->kind == S_WHY || s->remember) return impure(s->pos, "uses bonds or memory");
+    if (s->kind == S_BOND || s->kind == S_REWIND || s->kind == S_FLOW || s->kind == S_WHY || s->kind == S_IMAGINE || s->remember) return impure(s->pos, "uses bonds or memory");
     if (s->kind == S_SET && !changes_local(s->a, l)) return impure(s->pos, "changes a shared variable");
     if (!pure_expr(s->a) || !pure_expr(s->b) || !pure_stmt(s->body, l) || !pure_stmt(s->other, l)) return false;
     for (int i = 0; i < s->nlist; i++) if (!pure_stmt(s->list[i], l)) return false;

@@ -1,6 +1,7 @@
 // Single translation unit, compiled to LLVM bitcode and linked into every DeniC program.
 #include "num.c"
 #include "rt.c"
+#include "data.c"
 #include "bond.c"
 #include <signal.h>
 
@@ -11,7 +12,8 @@ static void on_segv(int sig) {
     if (write(2, m, sizeof m - 1)) {}
     _exit(1);
 }
-int main(void) {
+int main(int argc, char **argv) {
+    prog_argc = argc; prog_argv = argv;
     static char alt[65536];
     stack_t ss = {.ss_sp = alt, .ss_size = sizeof alt};
     sigaltstack(&ss, NULL);

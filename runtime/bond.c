@@ -171,7 +171,7 @@ Slot *dn_before(Cell *c, int64_t n) {
 int64_t dn_changes(Cell *c) { return avail(c); }
 List *dn_list(int64_t len, const char *desc);
 List *dn_history(Cell *c, const char *desc) {
-    int64_t n = avail(c), es = *desc == 'n' || *desc == 'v' ? 16 : 8;
+    int64_t n = avail(c), es = *desc == 'n' || *desc == 'v' || *desc == 'c' ? 16 : 8;
     List *l = dn_list(n + c->known, desc);
     for (int64_t i = 0; i < n; i++) memcpy(l->data + i * es, &c->past[c->npast - n + i].own, (size_t)es);
     if (c->known) memcpy(l->data + n * es, &c->val, (size_t)es);

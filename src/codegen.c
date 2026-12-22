@@ -1,0 +1,1363 @@
+// DeniC code generator: type checks the program and emits LLVM IR.
+#include "denic.h"
+#include <llvm-c/Analysis.h>
+#include <llvm-c/Core.h>
+#include <llvm-c/IRReader.h>
+#include <llvm-c/Target.h>
+#include <llvm-c/TargetMachine.h>
+#include <llvm-c/Transforms/PassBuilder.h>
+#include <math.h>
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef LLVMValueRef V;
+typedef LLVMTypeRef LT;
+typedef LLVMBasicBlockRef BB;
+
+// ---------- types ----------
+typedef enum { K_NONE, K_NUM, K_REAL, K_BOOL, K_TEXT, K_VEC2, K_MAT, K_LIST, K_EMPTY, K_CINT, K_CFLOAT } Kind;
+typedef struct Type { Kind k; struct Type *elem, *next; char *name, *desc; LT ll; } Type;
+static Type NONE = {.k = K_NONE, .name = "nothing"}, NUM = {.k = K_NUM, .name = "num", .desc = "n"}, REAL = {.k = K_REAL, .name = "real", .desc = "r"},
+    BOOL = {.k = K_BOOL, .name = "bool", .desc = "b"}, TEXT = {.k = K_TEXT, .name = "text", .desc = "t"}, VEC2 = {.k = K_VEC2, .name = "vec2", .desc = "v"},
+    MAT = {.k = K_MAT, .name = "mat", .desc = "m"}, EMPTY = {.k = K_EMPTY, .name = "an empty list", .desc = "[n"},
+    CINT = {.k = K_CINT, .name = "int"}, CFLOAT = {.k = K_CFLOAT, .name = "float"};
+static Type *lists;
+typedef struct { Type *t; V v; } Val;
+
+static LLVMContextRef C;
+static LLVMModuleRef M;
+static LLVMBuilderRef B;
+static LT i1, i8, i32, i64, f64, ptr, tnum, tvec2, tcell, tlist, tvoid;
+static LinkInfo info;
+
+static Type *list_of(Type *e) {
+    for (Type *l = lists; l; l = l->next) if (l->elem == e) return l;
+    Type *l = xalloc(sizeof *l);
+    *l = (Type){.k = K_LIST, .elem = e, .next = lists, .ll = ptr, .name = fmt_str("[%s]", e->name), .desc = fmt_str("[%s", e->desc)};
+    return lists = l;
+}
+static Type *resolve(TypeRef *r, bool ext) {
+    if (!r) return &NONE;
+    if (r->elem) return list_of(resolve(r->elem, false));
+    Type *all[] = {&NUM, &REAL, &BOOL, &TEXT, &VEC2, &MAT};
+    for (int i = 0; i < 6; i++) if (!strcmp(all[i]->name, r->name)) return all[i];
+    if (ext && !strcmp(r->name, "int")) return &CINT;
+    if (ext && !strcmp(r->name, "float")) return &CFLOAT;
+    if (!strcmp(r->name, "vec")) return list_of(&REAL);
+    if (!strcmp(r->name, "int") || !strcmp(r->name, "float"))
+        error_at(r->pos, "DeniC has 'num' (exact) and 'real' (fast, approximate) instead of '%s'", r->name);
+    error_at(r->pos, "I don't know the type '%s'; the types are num, real, bool, text, vec2, vec, mat and lists like [num]", r->name);
+}
+static int stride(Type *t) { return t->k == K_NUM || t->k == K_VEC2 ? 16 : 8; }
+
+// ---------- symbols and function context ----------
+typedef enum { Y_VALUE, Y_MEM, Y_CELL } SymKind;
+typedef struct Sym { SymKind kind; char *name; Type *t; V v; bool constant, remember; int block; struct Sym *next; } Sym;
+typedef struct NameList { const char *name; struct NameList *next; } NameList;
+typedef struct {
+    V fn; Type *ret; Sym *scope; int block; bool top, lines; Pos pos;
+    BB brk, cont; NameList *bonded; BB at;
+} Ctx;
+static Ctx cx;
+static Sym *globals;
+static int next_block = 1;
+static V dn_line;
+
+typedef struct Inst { Func *f; char *key; V fn; Type *ret; bool done; struct Inst *next; } Inst;
+static Inst *insts;
+static int inst_depth;
+extern jmp_buf *trying;
+
+static Ctx enter(V fn, Type *ret) {
+    Ctx old = cx;
+    old.at = LLVMGetInsertBlock(B);
+    cx = (Ctx){.fn = fn, .ret = ret, .block = next_block++};
+    LLVMAppendBasicBlockInContext(C, fn, "entry");
+    BB b = LLVMAppendBasicBlockInContext(C, fn, "body");
+    LLVMPositionBuilderAtEnd(B, b);
+    return old;
+}
+static void leave(Ctx old) {
+    BB e = LLVMGetEntryBasicBlock(cx.fn);
+    LLVMPositionBuilderAtEnd(B, e);
+    LLVMBuildBr(B, LLVMGetNextBasicBlock(e));
+    cx = old;
+    if (old.at) LLVMPositionBuilderAtEnd(B, old.at);
+}
+static BB block(const char *n) { return LLVMAppendBasicBlockInContext(C, cx.fn, n); }
+static void at(BB b) { LLVMPositionBuilderAtEnd(B, b); }
+static V alloca_(LT t) {
+    BB cur = LLVMGetInsertBlock(B);
+    LLVMPositionBuilderAtEnd(B, LLVMGetEntryBasicBlock(cx.fn));
+    V a = LLVMBuildAlloca(B, t, "");
+    LLVMSetAlignment(a, 16);
+    LLVMPositionBuilderAtEnd(B, cur);
+    return a;
+}
+static V ci(long v) { return LLVMConstInt(i64, (unsigned long long)v, true); }
+static V ci32(long v) { return LLVMConstInt(i32, (unsigned long long)v, true); }
+static V cb(bool v) { return LLVMConstInt(i1, v, false); }
+static V cr(double v) { return LLVMConstReal(f64, v); }
+static V cstr(const char *s) { return LLVMBuildGlobalStringPtr(B, s, "s"); }
+static V num_const(long n, long d) { V f[2] = {ci(n), ci(d)}; return LLVMConstStructInContext(C, f, 2, false); }
+static V pair(LT t, V a, V b) { return LLVMBuildInsertValue(B, LLVMBuildInsertValue(B, LLVMGetUndef(t), a, 0, ""), b, 1, ""); }
+static V part(V v, unsigned i) { return LLVMBuildExtractValue(B, v, i, ""); }
+static V int_num(V i) { return pair(tnum, i, ci(1)); }
+static V load(LT t, V p) { return LLVMBuildLoad2(B, t, p, ""); }
+static V offset(V p, long o) { V i = ci(o); return o ? LLVMBuildGEP2(B, i8, p, &i, 1, "") : p; }
+
+static V call_rt(const char *name, int n, V *args) {
+    V f = LLVMGetNamedFunction(M, name);
+    if (!f) { fprintf(stderr, "denic: internal error: missing runtime function %s\n", name); exit(1); }
+    LT ft = LLVMGlobalGetValueType(f);
+    V x[16]; unsigned k = 0;
+    for (int i = 0; i < n; i++) {   // two-field structs travel as two arguments
+        LT t = LLVMTypeOf(args[i]);
+        if (t == tnum || t == tvec2) { x[k++] = part(args[i], 0); x[k++] = part(args[i], 1); }
+        else x[k++] = args[i];
+    }
+    V c = LLVMBuildCall2(B, ft, f, x, k, "");
+    unsigned zx = LLVMGetEnumAttributeKindForName("zeroext", 7);
+    for (unsigned i = 0; i < k; i++) if (LLVMTypeOf(x[i]) == i1) LLVMAddCallSiteAttribute(c, i + 1, LLVMCreateEnumAttribute(C, zx, 0));
+    return c;
+}
+#define RT(name, ...) call_rt(name, (int)(sizeof((V[]){__VA_ARGS__}) / sizeof(V)), (V[]){__VA_ARGS__})
+static V libm(const char *name, int n, V *a) {
+    LT p[2] = {f64, f64};
+    LT ft = LLVMFunctionType(f64, p, (unsigned)n, false);
+    V f = LLVMGetNamedFunction(M, name);
+    if (!f) f = LLVMAddFunction(M, name, ft);
+    return LLVMBuildCall2(B, ft, f, a, (unsigned)n, "");
+}
+static void set_line(Pos p) { if (cx.lines) LLVMBuildStore(B, ci32(p.line), dn_line); }
+
+static Sym *lookup(const char *n) {
+    for (Sym *s = cx.scope; s; s = s->next) if (!strcmp(s->name, n)) return s;
+    for (Sym *s = globals; s; s = s->next) if (!strcmp(s->name, n)) return s;
+    return NULL;
+}
+static bool at_global(void) { return cx.top && cx.block == 0; }
+static Sym *declare(char *name, Type *t, SymKind k, V v, bool constant, Pos p) {
+    Sym **list = at_global() ? &globals : &cx.scope;
+    for (Sym *s = *list; s; s = s->next) if (s->block == cx.block && !strcmp(s->name, name)) error_at(p, "%s is already defined in this block", name);
+    if (t->k == K_NONE) error_at(p, "this has no value to put in %s", name);
+    Sym *s = xalloc(sizeof *s);
+    *s = (Sym){.kind = k, .name = name, .t = t, .v = v, .constant = constant, .block = cx.block, .next = *list};
+    return *list = s;
+}
+static V zero(Type *t) {
+    switch (t->k) {
+        case K_NUM: return num_const(0, 1);
+        case K_TEXT: return cstr("");
+        case K_LIST: case K_MAT: {   // a fresh empty list / 0x0 matrix
+            V g = LLVMAddGlobal(M, tlist, "empty");
+            LLVMSetInitializer(g, LLVMConstNull(tlist));
+            return g;
+        }
+        default: return LLVMConstNull(t->ll);
+    }
+}
+static V storage(Type *t, bool cell, const char *name) {
+    LT lt = cell ? tcell : t->ll;
+    if (!at_global()) return alloca_(lt);
+    V g = LLVMAddGlobal(M, lt, name);
+    LLVMSetLinkage(g, LLVMInternalLinkage);
+    LLVMSetInitializer(g, cell ? LLVMConstNull(lt) : zero(t));
+    LLVMSetAlignment(g, 16);
+    return g;
+}
+
+// ---------- conversions ----------
+static bool is_scalar(Type *t) { return t->k == K_NUM || t->k == K_REAL; }
+static bool can_coerce(Type *a, Type *b) {
+    return a == b || (a->k == K_NUM && b->k == K_REAL) || (a->k == K_EMPTY && b->k == K_LIST) ||
+        (a->k == K_LIST && b->k == K_LIST && a->elem->k == K_NUM && b->elem->k == K_REAL);
+}
+static V coerce(Val a, Type *t, Pos p) {
+    if (a.t == t) return a.v;
+    if (a.t->k == K_NUM && t->k == K_REAL) {
+        if (LLVMIsConstant(a.v)) {
+            V n = LLVMGetAggregateElement(a.v, 0), d = LLVMGetAggregateElement(a.v, 1);
+            if (n && d && LLVMIsAConstantInt(n) && LLVMIsAConstantInt(d)) return cr((double)LLVMConstIntGetSExtValue(n) / (double)LLVMConstIntGetSExtValue(d));
+        }
+        return RT("dn_num_real", a.v);
+    }
+    if (a.t->k == K_EMPTY && t->k == K_LIST) return a.v;
+    if (can_coerce(a.t, t)) return RT("dn_list_real", a.v);
+    if (a.t->k == K_REAL && t->k == K_NUM) error_at(p, "this is real (approximate) but num (exact) is needed here; use real for the variable, or round(...)");
+    error_at(p, "expected %s here, but this is %s", t->name, a.t->name);
+}
+static Val gen(Expr *e, Type *want);
+static Val value(Expr *e, Type *want) {
+    Val v = gen(e, want);
+    if (v.t->k == K_NONE) error_at(e->pos, "this doesn't produce a value");
+    return v;
+}
+static V as(Expr *e, Type *t) { return coerce(value(e, t), t, e->pos); }
+static bool is_fresh(Expr *e) {
+    switch (e->kind) {
+        case E_ID: case E_INDEX: case E_FIELD: case E_IF: return false;
+        case E_CALL: return e->a->kind == E_ID;
+        default: return true;
+    }
+}
+// Lists have value semantics: storing one that already has an owner copies it.
+static V own(V v, Type *t, Expr *e) { return t->k == K_LIST && !is_fresh(e) ? RT("dn_list_copy", v, cstr(t->desc + 1)) : v; }
+static V as_int(Expr *e) { V n = as(e, &NUM); return LLVMIsConstant(n) && LLVMConstIntGetSExtValue(LLVMGetAggregateElement(n, 1)) == 1 ? LLVMGetAggregateElement(n, 0) : RT("dn_num_int", n); }
+static V to_text(Val v) {
+    if (v.t->k == K_TEXT) return v.v;
+    if (v.t->k == K_NUM) return RT("dn_num_text", v.v);
+    if (v.t->k == K_REAL) return RT("dn_real_text", v.v);
+    V s = alloca_(tnum);
+    LLVMBuildStore(B, v.v, s);
+    return RT("dn_text_of", s, cstr(v.t->desc));
+}
+static void fail_if(V cond, const char *fn, V arg) {
+    BB bad = block("bad"), ok = block("ok");
+    LLVMBuildCondBr(B, cond, bad, ok);
+    at(bad); RT(fn, arg); LLVMBuildUnreachable(B);
+    at(ok);
+}
+static V read_sym(Sym *s) {
+    if (s->kind == Y_VALUE) return s->v;
+    if (s->kind == Y_CELL) {
+        V k = load(i8, offset(s->v, 16));
+        fail_if(LLVMBuildICmp(B, LLVMIntEQ, k, LLVMConstInt(i8, 0, false), ""), "dn_unknown", cstr(s->name));
+    }
+    return load(s->t->ll, s->v);
+}
+
+// ---------- operators ----------
+static const char *op_name(int op) {
+    static char b[2];
+    const char *c[] = {"<", "<=", ">", ">=", "==", "!=", "and", "or"};
+    if (op >= 256) return c[op - 256];
+    b[0] = (char)op; return b;
+}
+static V fop(int op, V a, V b) {
+    switch (op) {
+        case OP_ADD: return LLVMBuildFAdd(B, a, b, "");
+        case OP_SUB: return LLVMBuildFSub(B, a, b, "");
+        case OP_MUL: return LLVMBuildFMul(B, a, b, "");
+        case OP_DIV: return LLVMBuildFDiv(B, a, b, "");
+        case OP_MOD: return RT("dn_fmod", a, b);
+        default: return libm("pow", 2, (V[]){a, b});
+    }
+}
+static Val arith(int op, Val a, Val b, Pos p) {
+    Kind x = a.t->k, y = b.t->k;
+    if (x == K_TEXT || y == K_TEXT) {
+        if (op == OP_ADD) return (Val){&TEXT, RT("dn_concat", to_text(a), to_text(b))};
+    } else if (x == K_NUM && y == K_NUM) {
+        const char *f = op == OP_ADD ? "dn_num_add" : op == OP_SUB ? "dn_num_sub" : op == OP_MUL ? "dn_num_mul" : op == OP_DIV ? "dn_num_div" : op == OP_MOD ? "dn_num_mod" : "dn_num_pow";
+        return (Val){&NUM, RT(f, a.v, b.v)};
+    } else if (is_scalar(a.t) && is_scalar(b.t)) {
+        return (Val){&REAL, fop(op, coerce(a, &REAL, p), coerce(b, &REAL, p))};
+    } else if (x == K_VEC2 && y == K_VEC2 && (op == OP_ADD || op == OP_SUB)) {
+        return (Val){&VEC2, pair(tvec2, fop(op, part(a.v, 0), part(b.v, 0)), fop(op, part(a.v, 1), part(b.v, 1)))};
+    } else if ((x == K_VEC2 && is_scalar(b.t) && (op == OP_MUL || op == OP_DIV)) || (is_scalar(a.t) && y == K_VEC2 && op == OP_MUL)) {
+        if (y == K_VEC2) { Val t = a; a = b; b = t; }
+        V k = coerce(b, &REAL, p);
+        return (Val){&VEC2, pair(tvec2, fop(op, part(a.v, 0), k), fop(op, part(a.v, 1), k))};
+    } else if (x == K_MAT && y == K_MAT) {
+        if (op == OP_MUL) return (Val){&MAT, RT("dn_mat_mul", a.v, b.v)};
+        if (op == OP_ADD || op == OP_SUB) return (Val){&MAT, RT("dn_mat_op", a.v, b.v, ci32(op))};
+    } else if (x == K_MAT && y == K_LIST && is_scalar(b.t->elem) && op == OP_MUL) {
+        return (Val){list_of(&REAL), RT("dn_mat_vec", a.v, coerce(b, list_of(&REAL), p))};
+    } else if ((x == K_MAT && is_scalar(b.t) && (op == OP_MUL || op == OP_DIV)) || (is_scalar(a.t) && y == K_MAT && op == OP_MUL)) {
+        if (y == K_MAT) { Val t = a; a = b; b = t; }
+        return (Val){&MAT, RT("dn_mat_scale", a.v, coerce(b, &REAL, p), ci32(op))};
+    } else if (x == K_LIST && y == K_LIST && is_scalar(a.t->elem) && is_scalar(b.t->elem) && (op == OP_ADD || op == OP_SUB)) {
+        bool r = a.t->elem->k == K_REAL || b.t->elem->k == K_REAL;
+        Type *t = list_of(r ? &REAL : &NUM);
+        return (Val){t, RT("dn_vec_op", coerce(a, t, p), coerce(b, t, p), ci32(op), cb(r))};
+    } else if ((x == K_LIST && is_scalar(a.t->elem) && is_scalar(b.t) && (op == OP_MUL || op == OP_DIV)) || (is_scalar(a.t) && y == K_LIST && is_scalar(b.t->elem) && op == OP_MUL)) {
+        if (y == K_LIST) { Val t = a; a = b; b = t; }
+        bool r = a.t->elem->k == K_REAL || b.t->k == K_REAL;
+        Type *t = list_of(r ? &REAL : &NUM);
+        return (Val){t, RT(r ? "dn_vec_scale_r" : "dn_vec_scale_n", coerce(a, t, p), coerce(b, r ? &REAL : &NUM, p), ci32(op))};
+    }
+    if (op == OP_MUL && x == y && (x == K_VEC2 || x == K_LIST)) error_at(p, "use dot(a, b) to multiply two vectors");
+    error_at(p, "'%s' doesn't work between %s and %s", op_name(op), a.t->name, b.t->name);
+}
+static V compare(int op, Val a, Val b, Pos p) {
+    static const LLVMIntPredicate ip[] = {LLVMIntSLT, LLVMIntSLE, LLVMIntSGT, LLVMIntSGE, LLVMIntEQ, LLVMIntNE};
+    static const LLVMRealPredicate rp[] = {LLVMRealOLT, LLVMRealOLE, LLVMRealOGT, LLVMRealOGE, LLVMRealOEQ, LLVMRealUNE};
+    int i = op - OP_LT;
+    bool eq = op == OP_EQ || op == OP_NE;
+    if (a.t->k == K_NUM && b.t->k == K_NUM) return LLVMBuildICmp(B, ip[i], RT("dn_num_cmp", a.v, b.v), ci32(0), "");
+    if (is_scalar(a.t) && is_scalar(b.t)) return LLVMBuildFCmp(B, rp[i], coerce(a, &REAL, p), coerce(b, &REAL, p), "");
+    if (a.t->k == K_TEXT && b.t->k == K_TEXT) return LLVMBuildICmp(B, ip[i], RT("dn_text_cmp", a.v, b.v), ci32(0), "");
+    if (eq) {
+        V r = NULL;
+        if (a.t->k == K_BOOL && b.t->k == K_BOOL) return LLVMBuildICmp(B, ip[i], a.v, b.v, "");
+        if (a.t->k == K_VEC2 && b.t->k == K_VEC2)
+            r = LLVMBuildAnd(B, LLVMBuildFCmp(B, LLVMRealOEQ, part(a.v, 0), part(b.v, 0), ""), LLVMBuildFCmp(B, LLVMRealOEQ, part(a.v, 1), part(b.v, 1), ""), "");
+        else if ((a.t->k == K_LIST || a.t->k == K_EMPTY) && (b.t->k == K_LIST || b.t->k == K_EMPTY)) {
+            Type *t = can_coerce(a.t, b.t) ? b.t : a.t;
+            if (can_coerce(a.t, b.t) || can_coerce(b.t, a.t)) r = RT("dn_list_eq", coerce(a, t, p), coerce(b, t, p), cstr(t->desc + 1));
+        }
+        if (r) return op == OP_EQ ? r : LLVMBuildNot(B, r, "");
+    }
+    error_at(p, "'%s' can't compare %s with %s", op_name(op), a.t->name, b.t->name);
+}
+// Equality with rounding tolerance, used to verify bonds.
+static V close_to(Val a, Val b, Pos p) {
+    if (is_scalar(a.t) && is_scalar(b.t) && (a.t->k == K_REAL || b.t->k == K_REAL)) return RT("dn_close", coerce(a, &REAL, p), coerce(b, &REAL, p));
+    if (a.t->k == K_VEC2 && b.t->k == K_VEC2) return LLVMBuildAnd(B, RT("dn_close", part(a.v, 0), part(b.v, 0)), RT("dn_close", part(a.v, 1), part(b.v, 1)), "");
+    return compare(OP_EQ, a, b, p);
+}
+
+// ---------- expressions ----------
+static Val gen_call(Expr *e, Type *want);
+static Val gen_num(Expr *e) {
+    // small literals become constants, huge ones are parsed at run time
+    __int128 n = 0; long d = 1, scale = 0; int digits = 0; bool dot = false;
+    const char *s = e->s;
+    for (; *s && *s != 'e' && *s != 'E'; s++) {
+        if (*s == '.') { dot = true; continue; }
+        if (n || *s != '0') digits++;
+        if (digits > 18) goto big;
+        n = n * 10 + (*s - '0');
+        if (dot) scale--;
+    }
+    if (*s) scale += strtol(s + 1, NULL, 10);
+    if (!n) return (Val){&NUM, num_const(0, 1)};
+    for (; scale > 0; scale--) { n *= 10; if (n > INT64_MAX) goto big; }
+    if (scale < -18) goto big;
+    for (; scale < 0; scale++) d *= 10;
+    long a = (long)n, b = d;
+    while (b) { long t = a % b; a = b; b = t; }
+    return (Val){&NUM, num_const((long)n / a, d / a)};
+big:
+    return (Val){&NUM, RT("dn_num_parse", cstr(e->s))};
+}
+static Val gen_if(Expr *e, Type *want) {
+    V c = as(e->a, &BOOL);
+    BB yes = block("then"), no = block("else"), end = block("end");
+    LLVMBuildCondBr(B, c, yes, no);
+    at(yes); Val a = value(e->b, want); yes = LLVMGetInsertBlock(B);
+    at(no); Val b = value(e->c, want); no = LLVMGetInsertBlock(B);
+    Type *t = can_coerce(a.t, b.t) ? b.t : a.t;
+    if (!can_coerce(a.t, b.t) && !can_coerce(b.t, a.t)) error_at(e->pos, "both sides of this if must have the same type, but they are %s and %s", a.t->name, b.t->name);
+    at(yes); V va = coerce(a, t, e->pos); yes = LLVMGetInsertBlock(B); LLVMBuildBr(B, end);
+    at(no); V vb = coerce(b, t, e->pos); no = LLVMGetInsertBlock(B); LLVMBuildBr(B, end);
+    at(end);
+    V phi = LLVMBuildPhi(B, t->ll, "");
+    LLVMAddIncoming(phi, (V[]){va, vb}, (BB[]){yes, no}, 2);
+    return (Val){t, phi};
+}
+static Val gen_list(Expr *e, Type *want) {
+    Type *ew = want && want->k == K_LIST ? want->elem : NULL;
+    if (!e->n) return (Val){want && want->k == K_LIST ? want : &EMPTY, RT("dn_list", ci(0), cstr("n"))};
+    Val *v = xalloc(sizeof(Val) * (size_t)e->n);
+    Type *t = ew;
+    for (int i = 0; i < e->n; i++) {
+        v[i] = value(e->args[i], ew);
+        if (!t || (!can_coerce(v[i].t, t) && can_coerce(t, v[i].t))) t = v[i].t;
+    }
+    if (t->k == K_EMPTY) error_at(e->pos, "I can't tell what goes in these empty lists; give the variable a type, for example: var a: [[num]] = ...");
+    V l = RT("dn_list", ci(e->n), cstr(t->desc)), data = load(ptr, offset(l, 16));
+    for (int i = 0; i < e->n; i++)
+        LLVMBuildStore(B, own(coerce(v[i], t, e->args[i]->pos), t, e->args[i]), offset(data, (long)i * stride(t)));
+    return (Val){list_of(t), l};
+}
+static Sym *cell_of(Expr *e, const char *what) {
+    Sym *s = e->kind == E_ID ? lookup(e->s) : NULL;
+    if (!s || !s->remember) error_at(e->pos, "%s only works on variables declared with 'remember var'", what);
+    return s;
+}
+static Val gen_before(Expr *var, V n) {
+    Sym *s = cell_of(var, "before");
+    return (Val){s->t, load(s->t->ll, RT("dn_before", s->v, n))};
+}
+static Val gen_field(Expr *e) {
+    const char *f = e->s;
+    if (!strcmp(f, "before")) return gen_before(e->a, ci(1));
+    if (!strcmp(f, "changes")) return (Val){&NUM, int_num(RT("dn_changes", cell_of(e->a, f)->v))};
+    if (!strcmp(f, "history")) { Sym *s = cell_of(e->a, f); return (Val){list_of(s->t), RT("dn_history", s->v, cstr(s->t->desc))}; }
+    Val a = value(e->a, NULL);
+    if (a.t->k == K_VEC2 && !strcmp(f, "x")) return (Val){&REAL, part(a.v, 0)};
+    if (a.t->k == K_VEC2 && !strcmp(f, "y")) return (Val){&REAL, part(a.v, 1)};
+    if ((a.t->k == K_LIST || a.t->k == K_EMPTY) && !strcmp(f, "len")) return (Val){&NUM, int_num(load(i64, a.v))};
+    if (a.t->k == K_TEXT && !strcmp(f, "len")) return (Val){&NUM, int_num(RT("dn_text_len", a.v))};
+    if (a.t->k == K_MAT && !strcmp(f, "rows")) return (Val){&NUM, int_num(load(i64, a.v))};
+    if (a.t->k == K_MAT && !strcmp(f, "cols")) return (Val){&NUM, int_num(load(i64, offset(a.v, 8)))};
+    error_at(e->pos, "%s has no '.%s'", a.t->name, f);
+}
+static Val gen(Expr *e, Type *want) {
+    switch (e->kind) {
+        case E_NUM: return gen_num(e);
+        case E_TEXT: return (Val){&TEXT, cstr(e->s)};
+        case E_BOOL: return (Val){&BOOL, cb(e->op)};
+        case E_ID: {
+            Sym *s = lookup(e->s);
+            if (e->primes) error_at(e->pos, "write %s' with an argument, for example %s'(2)", e->s, e->s);
+            if (s) return (Val){s->t, read_sym(s)};
+            if (!strcmp(e->s, "pi")) return (Val){&REAL, cr(M_PI)};
+            if (!strcmp(e->s, "tau")) return (Val){&REAL, cr(2 * M_PI)};
+            if (!strcmp(e->s, "e")) return (Val){&REAL, cr(M_E)};
+            if (find_func(e->s)) error_at(e->pos, "%s is a function: call it with %s(...)", e->s, e->s);
+            error_at(e->pos, "I don't know '%s'; declare it with var or let", e->s);
+        }
+        case E_BIN: {
+            if (e->op == OP_AND || e->op == OP_OR) {
+                V a = as(e->a, &BOOL);
+                BB from = LLVMGetInsertBlock(B), rhs = block("rhs"), end = block("end");
+                if (e->op == OP_AND) LLVMBuildCondBr(B, a, rhs, end); else LLVMBuildCondBr(B, a, end, rhs);
+                at(rhs); V b = as(e->b, &BOOL); BB from2 = LLVMGetInsertBlock(B); LLVMBuildBr(B, end);
+                at(end);
+                V phi = LLVMBuildPhi(B, i1, "");
+                LLVMAddIncoming(phi, (V[]){a, b}, (BB[]){from, from2}, 2);
+                return (Val){&BOOL, phi};
+            }
+            bool cmp = e->op >= OP_LT;
+            Val a = value(e->a, cmp ? NULL : want), b = value(e->b, cmp ? a.t : want);
+            if (cmp) return (Val){&BOOL, compare(e->op, a, b, e->pos)};
+            return arith(e->op, a, b, e->pos);
+        }
+        case E_CHAIN: {
+            Val prev = value(e->args[0], NULL); V r = NULL;
+            for (int i = 1; i < e->n; i++) {
+                Val next = value(e->args[i], NULL);
+                V c = compare(e->ops[i - 1], prev, next, e->args[i]->pos);
+                r = r ? LLVMBuildAnd(B, r, c, "") : c;
+                prev = next;
+            }
+            return (Val){&BOOL, r};
+        }
+        case E_NEG: {
+            Val a = value(e->a, want);
+            if (a.t->k == K_REAL) return (Val){&REAL, LLVMBuildFNeg(B, a.v, "")};
+            if (a.t->k == K_NUM) {
+                V n = LLVMIsConstant(a.v) ? LLVMGetAggregateElement(a.v, 0) : NULL;
+                if (n) return (Val){&NUM, num_const(-LLVMConstIntGetSExtValue(n), LLVMConstIntGetSExtValue(LLVMGetAggregateElement(a.v, 1)))};
+                return (Val){&NUM, RT("dn_num_sub", num_const(0, 1), a.v)};
+            }
+            return arith(OP_MUL, a, (Val){&NUM, num_const(-1, 1)}, e->pos);
+        }
+        case E_NOT: return (Val){&BOOL, LLVMBuildNot(B, as(e->a, &BOOL), "")};
+        case E_FACT: return (Val){&NUM, RT("dn_num_fact", as(e->a, &NUM))};
+        case E_IF: return gen_if(e, want);
+        case E_LIST: return gen_list(e, want);
+        case E_RANGE: {
+            V a = as_int(e->a), b = as_int(e->b);
+            return (Val){list_of(&NUM), RT("dn_range", a, e->op ? LLVMBuildSub(B, b, ci(1), "") : b)};
+        }
+        case E_INTERP: {
+            V s = NULL;
+            for (int i = 0; i < e->n; i++) { V x = to_text(value(e->args[i], NULL)); s = s ? RT("dn_concat", s, x) : x; }
+            return (Val){&TEXT, s};
+        }
+        case E_INDEX: {
+            Val a = value(e->a, NULL);
+            if (a.t->k == K_MAT) {
+                if (!e->c) error_at(e->pos, "a matrix needs two indexes: m[row, column]");
+                V r = as_int(e->b), c = as_int(e->c);
+                return (Val){&REAL, RT("dn_mat_at", a.v, r, c)};
+            }
+            if (a.t->k != K_LIST || e->c) error_at(e->pos, "%s can't be indexed like this", a.t->name);
+            return (Val){a.t->elem, load(a.t->elem->ll, RT("dn_list_at", a.v, as_int(e->b), ci(stride(a.t->elem))))};
+        }
+        case E_FIELD: return gen_field(e);
+        case E_CALL: return gen_call(e, want);
+    }
+    return (Val){&NONE, NULL};
+}
+
+// ---------- changing variables ----------
+typedef struct { V addr, temp; Type *t; Sym *root; } Place;
+static Sym *root_of(Expr *e) {
+    Expr *r = e;
+    while (r->kind == E_INDEX || r->kind == E_FIELD) r = r->a;
+    if (r->kind != E_ID) error_at(e->pos, "this can't be changed; only variables can");
+    Sym *s = lookup(r->s);
+    if (!s) error_at(r->pos, "I don't know '%s'; create it first with: var %s = ...", r->s, r->s);
+    if (s->constant) error_at(r->pos, "%s can't be changed; only variables declared with var can", r->s);
+    return s;
+}
+static V address(Expr *e, V root, Sym *s, Type **t) {
+    if (e->kind == E_ID) { *t = s->t; return root; }
+    V a = address(e->a, root, s, t);
+    if (e->kind == E_FIELD) {
+        if ((*t)->k == K_VEC2 && (!strcmp(e->s, "x") || !strcmp(e->s, "y"))) { *t = &REAL; return offset(a, e->s[0] == 'y' ? 8 : 0); }
+        error_at(e->pos, ".%s of %s can't be changed", e->s, (*t)->name);
+    }
+    if ((*t)->k != K_LIST || e->c) error_at(e->pos, "items of %s can't be changed", (*t)->name);
+    *t = (*t)->elem;
+    return RT("dn_list_at", load(ptr, a), as_int(e->b), ci(stride(*t)));
+}
+static Place open_place(Expr *e) {
+    Place p = {.root = root_of(e)};
+    if (p.root->kind == Y_CELL) {   // work on a copy, then assign it as a whole
+        p.temp = alloca_(tnum);
+        if (e->kind != E_ID || p.root->t->k == K_LIST) {
+            V v = read_sym(p.root);
+            if (p.root->t->k == K_LIST) v = RT("dn_list_copy", v, cstr(p.root->t->desc + 1));
+            LLVMBuildStore(B, v, p.temp);
+        }
+        p.addr = address(e, p.temp, p.root, &p.t);
+    } else p.addr = address(e, p.root->v, p.root, &p.t);
+    return p;
+}
+static void close_place(Place p, V keep, int nkeep) {
+    if (p.temp) RT("dn_cell_set", p.root->v, p.temp, keep ? keep : LLVMConstNull(ptr), ci32(nkeep));
+}
+
+// ---------- calls ----------
+static V user_fn(Func *f) { return ((Inst *)f->cg)->fn; }
+static void need(Expr *e, int n, const char *usage) { if (e->n != n) error_at(e->pos, "usage: %s", usage); }
+
+static Inst *instance(Func *f, Type **types, int n, Pos p) {
+    char *key = fmt_str("%s", f->name);
+    for (int i = 0; i < n; i++) key = fmt_str("%s,%s", key, types[i]->name);
+    for (Inst *i = insts; i; i = i->next) if (i->f == f && !strcmp(i->key, key)) return i;
+
+    if (++inst_depth > 100) error_at(p, "%s keeps needing new versions of itself; write it with fn instead", f->name);
+    Inst *in = xalloc(sizeof *in);
+    *in = (Inst){.f = f, .key = key, .next = insts};
+    insts = in;
+    bool real = false;
+    LT *pt = xalloc(sizeof(LT) * (size_t)n);
+    for (int i = 0; i < n; i++) { pt[i] = types[i]->ll; real |= types[i]->k == K_REAL; }
+    Type *guess = real ? &REAL : &NUM;     // only matters if the function calls itself
+    for (int round = 0;; round++) {
+        in->ret = guess;
+        in->fn = LLVMAddFunction(M, fmt_str("m_%s", f->name), LLVMFunctionType(guess->ll, pt, (unsigned)n, false));
+        Ctx old = enter(in->fn, guess);
+        for (int i = 0; i < n; i++) declare(f->params[i], types[i], Y_VALUE, LLVMGetParam(in->fn, (unsigned)i), true, f->pos);
+        Val v = value(f->expr, NULL);
+        bool ok = v.t == guess;
+        if (ok) LLVMBuildRet(B, v.v); else LLVMBuildUnreachable(B);
+        leave(old);
+        if (ok) break;
+        LLVMReplaceAllUsesWith(in->fn, LLVMGetUndef(ptr));
+        LLVMDeleteFunction(in->fn);
+        if (round) error_at(f->pos, "I can't work out the result type of %s; write it with fn instead", f->name);
+        guess = v.t;
+    }
+    in->done = true;
+    inst_depth--;
+    return in;
+}
+static Val call_user(Func *f, Val *a, Expr *e) {
+    if (f->n != e->n) error_at(e->pos, "%s takes %d value%s, but got %d", f->name, f->n, f->n == 1 ? "" : "s", e->n);
+    V *v = xalloc(sizeof(V) * (size_t)(e->n + 1));
+    Inst *in;
+    if (f->kind == F_MATH) {
+        Type **t = xalloc(sizeof(Type *) * (size_t)(e->n + 1));
+        for (int i = 0; i < e->n; i++) { t[i] = a[i].t; v[i] = a[i].v; }
+        in = instance(f, t, e->n, e->pos);
+    } else {
+        in = f->cg;
+        for (int i = 0; i < e->n; i++) {
+            Type *t = resolve(f->ptypes[i], f->kind == F_EXTERN);
+            if (t->k == K_CINT) v[i] = LLVMBuildTrunc(B, RT("dn_num_int", coerce(a[i], &NUM, e->args[i]->pos)), i32, "");
+            else if (t->k == K_CFLOAT) v[i] = LLVMBuildFPTrunc(B, coerce(a[i], &REAL, e->args[i]->pos), LLVMFloatTypeInContext(C), "");
+            else v[i] = coerce(a[i], t, e->args[i]->pos);
+        }
+    }
+    V r = LLVMBuildCall2(B, LLVMGlobalGetValueType(in->fn), in->fn, v, (unsigned)e->n, "");
+    if (f->kind == F_FN) set_line(e->pos);
+    if (in->ret->k == K_CINT) return (Val){&NUM, int_num(LLVMBuildSExt(B, r, i64, ""))};
+    if (in->ret->k == K_CFLOAT) return (Val){&REAL, LLVMBuildFPExt(B, r, f64, "")};
+    return (Val){in->ret, r};
+}
+static Val call_args(Func *f, Expr *e) {
+    Val *a = xalloc(sizeof(Val) * (size_t)(e->n + 1));
+    for (int i = 0; i < e->n; i++) a[i] = value(e->args[i], f->ptypes && i < f->n ? resolve(f->ptypes[i], f->kind == F_EXTERN) : NULL);
+    return call_user(f, a, e);
+}
+static Func *func_arg(Expr *e) {
+    Func *f = e->kind == E_ID && !lookup(e->s) ? find_func(e->s) : NULL;
+    if (!f) error_at(e->pos, "expected the name of a function here, for example f, after defining f(x) = x^2");
+    return e->primes ? derivative_of(f, e->primes, e->pos) : f;
+}
+// A plain double -> double function around f, for the calculus routines.
+static V real_function(Expr *e) {
+    Func *f = func_arg(e);
+    V w = LLVMAddFunction(M, "wrap", LLVMFunctionType(f64, &f64, 1, false));
+    Ctx old = enter(w, &REAL);
+    Val a = {&REAL, LLVMGetParam(w, 0)};
+    Expr c = {.kind = E_CALL, .pos = e->pos, .n = 1, .args = &e};
+    LLVMBuildRet(B, coerce(call_user(f, &a, &c), &REAL, e->pos));
+    leave(old);
+    return w;
+}
+static Val gen_map(Expr *e) {
+    need(e, 2, "map(f, list)");
+    Func *f = func_arg(e->args[0]);
+    Val l = value(e->args[1], NULL);
+    if (l.t->k != K_LIST) error_at(e->args[1]->pos, "map needs a list, but this is %s", l.t->name);
+    V n = load(i64, l.v), src = load(ptr, offset(l.v, 16));
+    BB pre = LLVMGetInsertBlock(B), loop = block("map"), body = block("mapbody"), end = block("mapend");
+    at(loop);
+    V i = LLVMBuildPhi(B, i64, "");
+    LLVMBuildCondBr(B, LLVMBuildICmp(B, LLVMIntSLT, i, n, ""), body, end);
+    at(body);
+    V o = LLVMBuildMul(B, i, ci(stride(l.t->elem)), "");
+    Val x = {l.t->elem, load(l.t->elem->ll, LLVMBuildGEP2(B, i8, src, &o, 1, ""))};
+    Expr c = {.kind = E_CALL, .pos = e->pos, .n = 1, .args = &e->args[1]};
+    Val r = call_user(f, &x, &c);
+    if (r.t->k == K_NONE) error_at(e->pos, "%s doesn't return a value", f->name);
+    BB body_end = LLVMGetInsertBlock(B);
+    at(pre);
+    V out = RT("dn_list", n, cstr(r.t->desc)), dst = load(ptr, offset(out, 16));
+    LLVMBuildBr(B, loop);
+    at(body_end);
+    V o2 = LLVMBuildMul(B, i, ci(stride(r.t)), "");
+    LLVMBuildStore(B, r.v, LLVMBuildGEP2(B, i8, dst, &o2, 1, ""));
+    V next = LLVMBuildAdd(B, i, ci(1), "");
+    LLVMBuildBr(B, loop);
+    LLVMAddIncoming(i, (V[]){ci(0), next}, (BB[]){pre, body_end}, 2);
+    at(end);
+    return (Val){list_of(r.t), out};
+}
+static Val gen_builtin(Expr *e, Type *want) {
+    const char *f = e->a->s;
+    Expr **x = e->args;
+    #define IS(name) (!strcmp(f, name))
+    #define R(type, ...) return (Val){type, __VA_ARGS__}
+    if (IS("print")) {
+        if (!e->n) RT("dn_print", cstr(""), cb(true));
+        for (int i = 0; i < e->n; i++) RT("dn_print", to_text(value(x[i], NULL)), cb(i == e->n - 1));
+        R(&NONE, NULL);
+    }
+    static const char *m1[][2] = {{"sin", "sin"}, {"cos", "cos"}, {"tan", "tan"}, {"asin", "asin"}, {"acos", "acos"}, {"atan", "atan"},
+        {"sinh", "sinh"}, {"cosh", "cosh"}, {"tanh", "tanh"}, {"exp", "exp"}, {"ln", "log"}, {"log10", "log10"}, {"sqrt", "sqrt"}};
+    for (int i = 0; i < 13; i++) if (IS(m1[i][0])) {
+        need(e, 1, fmt_str("%s(x)", f));
+        V a = as(x[0], &REAL);
+        R(&REAL, libm(m1[i][1], 1, &a));
+    }
+    if (IS("atan2")) { need(e, 2, "atan2(y, x)"); V a[2]; a[0] = as(x[0], &REAL); a[1] = as(x[1], &REAL); R(&REAL, libm("atan2", 2, a)); }
+    if (IS("abs")) {
+        need(e, 1, "abs(x)");
+        Val a = value(x[0], NULL);
+        if (a.t->k == K_NUM) R(&NUM, RT("dn_num_abs", a.v));
+        V r = coerce(a, &REAL, x[0]->pos);
+        R(&REAL, libm("fabs", 1, &r));
+    }
+    if (IS("floor") || IS("ceil") || IS("round")) {
+        need(e, 1, fmt_str("%s(x)", f));
+        Val a = value(x[0], NULL);
+        if (a.t->k == K_NUM) R(&NUM, RT(fmt_str("dn_num_%s", f), a.v));
+        V r = coerce(a, &REAL, x[0]->pos);
+        R(&NUM, RT("dn_num_of_real", libm(f, 1, &r)));
+    }
+    if (IS("min") || IS("max")) {
+        if (e->n < 2) error_at(e->pos, "usage: %s(a, b, ...)", f);
+        Val a = value(x[0], NULL);
+        for (int i = 1; i < e->n; i++) {
+            Val b = value(x[i], NULL);
+            Type *t = can_coerce(a.t, b.t) ? b.t : a.t;
+            if (!is_scalar(t)) error_at(x[i]->pos, "%s needs numbers", f);
+            a = (Val){t, coerce(a, t, x[0]->pos)}; b = (Val){t, coerce(b, t, x[i]->pos)};
+            a.v = LLVMBuildSelect(B, compare(f[1] == 'i' ? OP_LE : OP_GE, a, b, e->pos), a.v, b.v, "");
+        }
+        return a;
+    }
+    if (IS("gcd") || IS("lcm")) {
+        need(e, 2, fmt_str("%s(a, b)", f));
+        V a = as(x[0], &NUM), b = as(x[1], &NUM), g = RT("dn_num_gcd", a, b);
+        if (f[0] == 'g') R(&NUM, g);
+        R(&NUM, RT("dn_num_abs", RT("dn_num_mul", RT("dn_num_div", a, g), b)));
+    }
+    if (IS("real")) {
+        need(e, 1, "real(x)");
+        Val a = value(x[0], NULL);
+        if (a.t->k == K_TEXT) a = (Val){&NUM, RT("dn_num_parse", a.v)};
+        if (a.t->k == K_LIST) R(list_of(&REAL), coerce(a, list_of(&REAL), x[0]->pos));
+        R(&REAL, coerce(a, &REAL, x[0]->pos));
+    }
+    if (IS("num")) {
+        need(e, 1, "num(x)");
+        Val a = value(x[0], NULL);
+        if (a.t->k == K_TEXT) R(&NUM, RT("dn_num_parse", a.v));
+        if (a.t->k == K_REAL) R(&NUM, RT("dn_num_of_real", a.v));
+        R(&NUM, coerce(a, &NUM, x[0]->pos));
+    }
+    if (IS("text")) { need(e, 1, "text(x)"); R(&TEXT, to_text(value(x[0], NULL))); }
+    if (IS("input")) { if (e->n > 1) need(e, 1, "input(\"question\")"); R(&TEXT, RT("dn_input", e->n ? as(x[0], &TEXT) : cstr(""))); }
+    if (IS("random")) {
+        if (!e->n) R(&REAL, call_rt("dn_random", 0, NULL));
+        need(e, 2, "random() for a real between 0 and 1, or random(1, 6) for a whole number");
+        V a = as(x[0], &NUM), b = as(x[1], &NUM);
+        R(&NUM, RT("dn_random_int", a, b));
+    }
+    if (IS("vec2")) { need(e, 2, "vec2(x, y)"); V a = as(x[0], &REAL), b = as(x[1], &REAL); R(&VEC2, pair(tvec2, a, b)); }
+    if (IS("vec")) { Expr l = *e; l.kind = E_LIST; Type *t = list_of(&REAL); R(t, coerce(gen_list(&l, t), t, e->pos)); }
+    if (IS("mat")) {
+        Expr l = *e; l.kind = E_LIST;
+        Type *t = list_of(list_of(&REAL));
+        if (!e->n) error_at(e->pos, "usage: mat([1, 2], [3, 4])");
+        if (e->n == 1) { Val a = value(x[0], t); if (a.t == t) R(&MAT, RT("dn_mat", a.v)); }
+        for (int i = 0; i < e->n; i++) if (x[i]->kind != E_LIST && x[i]->kind != E_ID) error_at(x[i]->pos, "each row of a matrix is a list, for example: mat([1, 2], [3, 4])");
+        R(&MAT, RT("dn_mat", coerce(gen_list(&l, t), t, e->pos)));
+    }
+    if (IS("fill")) {   // fill(n, value)
+        need(e, 2, "fill(count, value)");
+        V n = as_int(x[0]);
+        Val v = value(x[1], want && want->k == K_LIST ? want->elem : NULL);
+        if (want && want->k == K_LIST && can_coerce(v.t, want->elem)) v = (Val){want->elem, coerce(v, want->elem, e->pos)};
+        if (v.t->k == K_EMPTY) error_at(x[1]->pos, "I can't tell what goes in this empty list");
+        V neg = LLVMBuildICmp(B, LLVMIntSLT, n, ci(0), "");
+        n = LLVMBuildSelect(B, neg, ci(0), n, "");
+        V l = RT("dn_list", n, cstr(v.t->desc)), data = load(ptr, offset(l, 16));
+        BB pre = LLVMGetInsertBlock(B), loop = block("fill"), body = block("fillbody"), end = block("fillend");
+        LLVMBuildBr(B, loop); at(loop);
+        V i = LLVMBuildPhi(B, i64, "");
+        LLVMBuildCondBr(B, LLVMBuildICmp(B, LLVMIntSLT, i, n, ""), body, end);
+        at(body);
+        V o = LLVMBuildMul(B, i, ci(stride(v.t)), "");
+        V item = v.t->k == K_LIST ? RT("dn_list_copy", v.v, cstr(v.t->desc + 1)) : v.v;
+        LLVMBuildStore(B, item, LLVMBuildGEP2(B, i8, data, &o, 1, ""));
+        V next = LLVMBuildAdd(B, i, ci(1), "");
+        LLVMBuildBr(B, loop);
+        LLVMAddIncoming(i, (V[]){ci(0), next}, (BB[]){pre, body}, 2);
+        at(end);
+        R(list_of(v.t), l);
+    }
+    if (IS("sum") || IS("sort")) {
+        need(e, 1, fmt_str("%s(list)", f));
+        Val a = value(x[0], NULL);
+        if (a.t->k == K_LIST && IS("sum") && is_scalar(a.t->elem)) R(a.t->elem, RT(a.t->elem->k == K_REAL ? "dn_sum_r" : "dn_sum_n", a.v));
+        if (a.t->k == K_LIST && IS("sort") && (is_scalar(a.t->elem) || a.t->elem->k == K_TEXT)) R(a.t, RT("dn_sort", a.v, cstr(a.t->desc + 1)));
+        error_at(x[0]->pos, "%s doesn't work on %s", f, a.t->name);
+    }
+    if (IS("merge") || IS("join")) {
+        need(e, 2, fmt_str("%s(left, right)", f));
+        Val a = value(x[0], want), b = value(x[1], a.t);
+        Type *t = can_coerce(a.t, b.t) ? b.t : a.t;
+        if (t->k != K_LIST) error_at(x[0]->pos, "%s needs two lists", f);
+        if (IS("merge") && !is_scalar(t->elem) && t->elem->k != K_TEXT) error_at(e->pos, "merge needs lists of numbers or text");
+        R(t, RT(IS("merge") ? "dn_merge" : "dn_list_concat", coerce(a, t, x[0]->pos), coerce(b, t, x[1]->pos), cstr(t->desc + 1)));
+    }
+    if (IS("dot") || IS("dist")) {
+        need(e, 2, fmt_str("%s(a, b)", f));
+        Val a = value(x[0], NULL), b = value(x[1], NULL);
+        if (a.t->k == K_VEC2 && b.t->k == K_VEC2) {
+            if (IS("dist")) { Val d = arith(OP_SUB, a, b, e->pos); R(&REAL, libm("hypot", 2, (V[]){part(d.v, 0), part(d.v, 1)})); }
+            R(&REAL, LLVMBuildFAdd(B, LLVMBuildFMul(B, part(a.v, 0), part(b.v, 0), ""), LLVMBuildFMul(B, part(a.v, 1), part(b.v, 1), ""), ""));
+        }
+        if (a.t->k != K_LIST || b.t->k != K_LIST || !is_scalar(a.t->elem) || !is_scalar(b.t->elem)) error_at(e->pos, "%s needs two vectors", f);
+        if (IS("dist")) {
+            Type *t = list_of(&REAL);
+            V d = RT("dn_vec_op", coerce(a, t, e->pos), coerce(b, t, e->pos), ci32('-'), cb(true)), s = RT("dn_dot_r", d, d);
+            R(&REAL, libm("sqrt", 1, &s));
+        }
+        Type *t = can_coerce(a.t, b.t) ? b.t : a.t;
+        R(t->elem, RT(t->elem->k == K_REAL ? "dn_dot_r" : "dn_dot_n", coerce(a, t, e->pos), coerce(b, t, e->pos)));
+    }
+    if (IS("norm") || IS("unit")) {
+        need(e, 1, fmt_str("%s(v)", f));
+        Val a = value(x[0], NULL);
+        if (a.t->k == K_VEC2) {
+            V n = libm("hypot", 2, (V[]){part(a.v, 0), part(a.v, 1)});
+            if (IS("norm")) R(&REAL, n);
+            n = LLVMBuildSelect(B, LLVMBuildFCmp(B, LLVMRealOEQ, n, cr(0), ""), cr(1), n, "");
+            return arith(OP_DIV, a, (Val){&REAL, n}, e->pos);
+        }
+        V l = coerce(a, list_of(&REAL), x[0]->pos), s = RT("dn_dot_r", l, l), n = libm("sqrt", 1, &s);
+        if (IS("norm")) R(&REAL, n);
+        n = LLVMBuildSelect(B, LLVMBuildFCmp(B, LLVMRealOEQ, n, cr(0), ""), cr(1), n, "");
+        return arith(OP_DIV, (Val){list_of(&REAL), l}, (Val){&REAL, n}, e->pos);
+    }
+    if (IS("transpose")) { need(e, 1, "transpose(m)"); R(&MAT, RT("dn_transpose", as(x[0], &MAT))); }
+    if (IS("inverse")) { need(e, 1, "inverse(m)"); R(&MAT, RT("dn_inverse", as(x[0], &MAT))); }
+    if (IS("det")) { need(e, 1, "det(m)"); R(&REAL, RT("dn_det", as(x[0], &MAT))); }
+    if (IS("identity")) { need(e, 1, "identity(size)"); R(&MAT, RT("dn_identity", as(x[0], &NUM))); }
+    if (IS("solve")) { need(e, 2, "solve(A, b)"); V a = as(x[0], &MAT), b = as(x[1], list_of(&REAL)); R(list_of(&REAL), RT("dn_solve", a, b)); }
+    if (IS("integral")) { need(e, 3, "integral(f, from, to)"); V g = real_function(x[0]), a = as(x[1], &REAL), b = as(x[2], &REAL); R(&REAL, RT("dn_integral", g, a, b)); }
+    if (IS("root")) { need(e, 2, "root(f, starting_guess)"); V g = real_function(x[0]), a = as(x[1], &REAL); R(&REAL, RT("dn_find_root", g, a)); }
+    if (IS("map")) return gen_map(e);
+    if (IS("stop")) {
+        need(e, 1, "stop(\"message\")");
+        RT("dn_fail_msg", as(x[0], &TEXT));
+        LLVMBuildUnreachable(B); at(block("dead"));
+        R(&NONE, NULL);
+    }
+    if (IS("__root")) {   // made by invert()
+        Val a = value(x[0], NULL), k = value(x[1], NULL), old = value(x[2], NULL);
+        if (a.t->k == K_NUM && old.t->k == K_NUM && k.t->k == K_NUM) R(&NUM, RT("dn_num_root", a.v, k.v, old.v));
+        V p = coerce(a, &REAL, e->pos), q = coerce(k, &REAL, e->pos), r = coerce(old, &REAL, e->pos);
+        R(&REAL, RT("dn_root", p, q, r));
+    }
+    error_at(e->pos, "I don't know a function called '%s'", f);
+}
+
+// Game functions live in runtime/game.c. Signature letters: v vec2, r real, t text, n whole number; result b, r, v or - for nothing.
+static const struct { const char *name, *sig; } game_fns[] = {
+    {"window.start", "-nnt"}, {"window.open", "b"}, {"window.dt", "r"}, {"window.time", "r"}, {"window.close", "-"}, {"window.screenshot", "-t"},
+    {"draw.clear", "-t"}, {"draw.circle", "-vrt"}, {"draw.ring", "-vrrt"}, {"draw.rect", "-vvt"}, {"draw.line", "-vvrt"}, {"draw.heart", "-vrt"}, {"draw.text", "-tvrt"}, {"draw.text_width", "rtr"},
+    {"key.down", "bt"}, {"key.pressed", "bt"}, {"mouse.pos", "v"}, {"mouse.down", "b"}, {"mouse.pressed", "b"},
+};
+static bool is_game(const char *s) { return !strcmp(s, "window") || !strcmp(s, "draw") || !strcmp(s, "key") || !strcmp(s, "mouse"); }
+static Val gen_game(Expr *e) {
+    char *name = fmt_str("%s.%s", e->a->a->s, e->a->s);
+    for (size_t i = 0; i < sizeof game_fns / sizeof *game_fns; i++) {
+        if (strcmp(game_fns[i].name, name)) continue;
+        const char *s = game_fns[i].sig;
+        if ((int)strlen(s) - 1 != e->n) error_at(e->pos, "%s takes %d values, but got %d", name, (int)strlen(s) - 1, e->n);
+        V v[16]; LT t[16]; unsigned k = 0;
+        for (int j = 0; j < e->n; j++) switch (s[j + 1]) {
+            case 'v': { V a = as(e->args[j], &VEC2); v[k++] = part(a, 0); v[k++] = part(a, 1); break; }
+            case 'r': v[k++] = as(e->args[j], &REAL); break;
+            case 't': v[k++] = as(e->args[j], &TEXT); break;
+            default:  v[k++] = as_int(e->args[j]); break;
+        }
+        for (unsigned j = 0; j < k; j++) t[j] = LLVMTypeOf(v[j]);
+        char *c = fmt_str("dng_%s_%s", e->a->a->s, e->a->s);
+        LT rt = s[0] == 'b' ? i32 : s[0] == 'r' ? f64 : s[0] == 'v' ? tvec2 : tvoid, ft = LLVMFunctionType(rt, t, k, false);
+        V f = LLVMGetNamedFunction(M, c);
+        if (!f) f = LLVMAddFunction(M, c, ft);
+        info.game = true;
+        V r = LLVMBuildCall2(B, ft, f, v, k, "");
+        if (s[0] == 'b') return (Val){&BOOL, LLVMBuildICmp(B, LLVMIntNE, r, ci32(0), "")};
+        return (Val){s[0] == 'r' ? &REAL : s[0] == 'v' ? &VEC2 : &NONE, r};
+    }
+    error_at(e->a->pos, "I don't know '%s'", name);
+}
+static Val gen_call(Expr *e, Type *want) {
+    if (e->a->kind == E_FIELD) {
+        Expr *obj = e->a->a; const char *m = e->a->s;
+        if (obj->kind == E_ID && !lookup(obj->s) && is_game(obj->s)) return gen_game(e);
+        if (!strcmp(m, "before")) { need(e, 1, "x.before(steps)"); return gen_before(obj, as_int(e->args[0])); }
+        if (!strcmp(m, "push")) {
+            need(e, 1, "list.push(value)");
+            Sym *s = root_of(obj);
+            Type *hint = obj->kind == E_ID && s->t->k == K_LIST ? s->t->elem : NULL;
+            Val v = value(e->args[0], hint);
+            Place p = open_place(obj);
+            if (p.t->k != K_LIST) error_at(e->pos, "push needs a list, but this is %s", p.t->name);
+            V x = own(coerce(v, p.t->elem, e->args[0]->pos), p.t->elem, e->args[0]);
+            LLVMBuildStore(B, x, RT("dn_list_push", load(ptr, p.addr), cstr(p.t->desc + 1)));
+            close_place(p, NULL, 0);
+            return (Val){&NONE, NULL};
+        }
+        if (!strcmp(m, "pop")) {
+            need(e, 0, "list.pop()");
+            Place p = open_place(obj);
+            if (p.t->k != K_LIST) error_at(e->pos, "pop needs a list, but this is %s", p.t->name);
+            V x = load(p.t->elem->ll, RT("dn_list_pop", load(ptr, p.addr), cstr(p.t->desc + 1)));
+            close_place(p, NULL, 0);
+            return (Val){p.t->elem, x};
+        }
+        error_at(e->a->pos, "I don't know a function called '.%s(...)'", m);
+    }
+    Func *f = find_func(e->a->s);
+    if (f && e->a->primes) f = derivative_of(f, e->a->primes, e->pos);
+    else if (e->a->primes) error_at(e->pos, "only your own functions have derivatives: define g(x) = %s(x), then use g'", e->a->s);
+    if (f) return call_args(f, e);
+    if (lookup(e->a->s)) error_at(e->pos, "%s is a variable, not a function; to multiply, write %s * (...)", e->a->s, e->a->s);
+    return gen_builtin(e, want);
+}
+
+// ---------- bonds ----------
+static void collect_ids(Expr *e, NameList **l) {
+    if (!e) return;
+    if (e->kind == E_ID) {
+        for (NameList *n = *l; n; n = n->next) if (!strcmp(n->name, e->s)) return;
+        NameList *n = xalloc(sizeof *n); n->name = e->s; n->next = *l; *l = n;
+        return;
+    }
+    if (!(e->kind == E_CALL && e->a->kind == E_ID)) collect_ids(e->a, l);
+    collect_ids(e->b, l); collect_ids(e->c, l);
+    for (int i = 0; i < e->n; i++) collect_ids(e->args[i], l);
+}
+static void find_bonded(Stmt *s, NameList **l) {
+    if (!s) return;
+    if (s->kind == S_BOND) { collect_ids(s->a, l); collect_ids(s->b, l); }
+    find_bonded(s->body, l); find_bonded(s->other, l);
+    for (int i = 0; i < s->nlist; i++) find_bonded(s->list[i], l);
+}
+static bool in_list(NameList *l, const char *n) { for (; l; l = l->next) if (!strcmp(l->name, n)) return true; return false; }
+
+// Bind every bond variable to the value in its cell; `target` can be overridden.
+static void bind(Sym **v, int n, V vars, int target, V with) {
+    for (int i = 0; i < n; i++) {
+        V x = i == target && with ? with : load(v[i]->t->ll, load(ptr, offset(vars, 8L * i)));
+        if (i == target && !with && v[i]->t->k == K_NUM)   // unknown so far: read as 0
+            x = LLVMBuildSelect(B, LLVMBuildICmp(B, LLVMIntEQ, part(x, 1), ci(0), ""), LLVMBuildSelect(B, LLVMBuildICmp(B, LLVMIntEQ, part(x, 0), ci(0), ""), num_const(0, 1), x, ""), x, "");
+        declare(v[i]->name, v[i]->t, Y_VALUE, x, true, (Pos){0, 0});
+    }
+}
+static V residual(Stmt *s, Type *t) {
+    Val a = value(s->a, NULL), b = value(s->b, NULL);
+    return arith(OP_SUB, (Val){t, coerce(a, t, s->pos)}, (Val){t, coerce(b, t, s->pos)}, s->pos).v;
+}
+static V bond_fn(const char *n, LT ret) { return LLVMAddFunction(M, n, LLVMFunctionType(ret, &ptr, 1, false)); }
+static V solver(Stmt *s, Sym **v, int n, int k, int method) {
+    V volatile fn = bond_fn("solve", tvoid), g = NULL;
+    jmp_buf jb, *outer = trying;
+    Ctx saved = cx;
+    BB volatile pos = LLVMGetInsertBlock(B);
+    Inst *before = insts;
+    int depth = inst_depth;
+    if (setjmp(jb)) {   // this method doesn't work for this equation
+        trying = outer;
+        inst_depth = depth;
+        cx = saved;
+        LLVMPositionBuilderAtEnd(B, pos);
+        while (insts != before) {   // drop half-made helper functions
+            if (!insts->done) { LLVMReplaceAllUsesWith(insts->fn, LLVMGetUndef(ptr)); LLVMDeleteFunction(insts->fn); }
+            else insts->f = NULL;   // complete but may use a dropped one: never reuse
+            insts = insts->next;
+        }
+        LLVMDeleteFunction(fn);
+        if (g) LLVMDeleteFunction(g);
+        return NULL;
+    }
+    trying = &jb;
+    Type *t = v[k]->t;
+    Ctx old = enter(fn, &NONE);
+    V vars = LLVMGetParam(fn, 0), out = NULL;
+    if (method == 0) {
+        Expr *e = invert(s->a, s->b, v[k]->name);
+        if (!e) error_at(s->pos, "no inverse");
+        bind(v, n, vars, k, NULL);
+        out = as(simplify(e), t);
+    } else if (t->k == K_REAL) {
+        g = LLVMAddFunction(M, "residual", LLVMFunctionType(f64, (LT[]){ptr, f64}, 2, false));
+        Ctx o2 = enter(g, &REAL);
+        bind(v, n, LLVMGetParam(g, 0), k, LLVMGetParam(g, 1));
+        LLVMBuildRet(B, residual(s, &REAL));
+        leave(o2);
+        out = RT("dn_newton", g, vars, load(f64, load(ptr, offset(vars, 8L * k))));
+    } else if (t->k == K_NUM) {   // exact, if the equation is linear in this variable
+        V r[2];
+        for (int i = 0; i < 2; i++) {
+            cx.scope = NULL;
+            bind(v, n, vars, k, num_const(i, 1));
+            r[i] = residual(s, &NUM);
+        }
+        out = RT("dn_num_div", RT("dn_num_sub", num_const(0, 1), r[0]), RT("dn_num_sub", r[1], r[0]));
+    } else error_at(s->pos, "no method");
+    LLVMBuildStore(B, out, load(ptr, offset(vars, 8L * k)));
+    LLVMBuildRetVoid(B);
+    leave(old);
+    trying = outer;
+    return fn;
+}
+static void gen_bond(Stmt *s) {
+    NameList *ids = NULL;
+    collect_ids(s->a, &ids); collect_ids(s->b, &ids);
+    Sym *v[64]; int n = 0, lhs = -1, free = 0;
+    for (NameList *l = ids; l; l = l->next) {
+        Sym *y = lookup(l->name);
+        if (!y) continue;    // pi, e, or an error reported below
+        if (n == 64) error_at(s->pos, "this bond has too many variables");
+        if (y->kind == Y_CELL) {
+            if (y->block != cx.block || (!cx.top && cx.block == 0)) error_at(s->pos, "%s was created in a different block; a bond belongs right next to its variables", y->name);
+            free++;
+        } else if (!y->constant) error_at(s->pos, "%s can't be used in this bond", y->name);
+        v[n++] = y;
+    }
+    // Check function first: it also reports type errors in the equation.
+    V check = bond_fn("holds", i1);
+    LLVMAddAttributeAtIndex(check, 0, LLVMCreateEnumAttribute(C, LLVMGetEnumAttributeKindForName("zeroext", 7), 0));
+    Ctx old = enter(check, &BOOL);
+    bind(v, n, LLVMGetParam(check, 0), -1, NULL);
+    Val a = value(s->a, NULL), b = value(s->b, NULL);
+    LLVMBuildRet(B, close_to(a, b, s->pos));
+    leave(old);
+    if (!free) error_at(s->pos, "a bond needs at least one variable declared with var");
+    V *solve = xalloc(sizeof(V) * (size_t)n);
+    V arr = alloca_(LLVMArrayType2(ptr, (unsigned)n));
+    for (int i = 0; i < n; i++) {
+        V cell = v[i]->v;
+        solve[i] = NULL;
+        if (v[i]->kind == Y_CELL) {
+            solve[i] = solver(s, v, n, i, 0);
+            if (!solve[i]) solve[i] = solver(s, v, n, i, 1);
+            if (s->a->kind == E_ID && !strcmp(s->a->s, v[i]->name)) lhs = i;
+        } else {
+            V slot = alloca_(tnum);
+            LLVMBuildStore(B, read_sym(v[i]), slot);
+            cell = alloca_(tcell);
+            RT("dn_const_cell", cell, slot);
+        }
+        if (!solve[i]) solve[i] = LLVMConstNull(ptr);
+        LLVMBuildStore(B, cell, offset(arr, 8L * i));
+    }
+    V table = LLVMAddGlobal(M, LLVMArrayType2(ptr, (unsigned)n), "solvers");
+    LLVMSetInitializer(table, LLVMConstArray2(ptr, solve, (unsigned)n));
+    LLVMSetLinkage(table, LLVMInternalLinkage);
+    RT("dn_bond", arr, ci32(n), table, check, ci32(lhs), ci32(s->pos.line), cstr(s->text));
+}
+
+// ---------- statements ----------
+static void gen_stmt(Stmt *s);
+static void gen_block(Stmt *b) {
+    int old = cx.block; Sym *scope = cx.scope;
+    cx.block = next_block++;
+    for (int i = 0; i < b->nlist; i++) gen_stmt(b->list[i]);
+    cx.block = old; cx.scope = scope;
+}
+static void gen_var(Stmt *s) {
+    Type *t = s->type ? resolve(s->type, false) : NULL;
+    Val v = {0};
+    if (s->a) {
+        v = value(s->a, t);
+        if (!t) t = v.t;
+        if (t->k == K_EMPTY) error_at(s->a->pos, "I can't tell what goes in this empty list; write for example: var %s: [num] = []", s->names[0]);
+        v = (Val){t, coerce(v, t, s->a->pos)};
+    }
+    for (int i = 0; i < s->n; i++) {
+        bool cell = s->remember || in_list(cx.bonded, s->names[i]);
+        V init = s->a ? (i && t->k == K_LIST ? RT("dn_list_copy", v.v, cstr(t->desc + 1)) : own(v.v, t, s->a)) : NULL;
+        V mem = storage(t, cell, s->names[i]);
+        Sym *y = declare(s->names[i], t, cell ? Y_CELL : Y_MEM, mem, false, s->npos[i]);
+        y->remember = s->remember;
+        if (cell) {
+            RT("dn_cell_init", mem, cstr(y->name), cb(s->remember), ci(s->limit));
+            if (init) { V tmp = alloca_(tnum); LLVMBuildStore(B, init, tmp); RT("dn_cell_set", mem, tmp, LLVMConstNull(ptr), ci32(0)); }
+        } else LLVMBuildStore(B, init ? init : t->k == K_LIST ? RT("dn_list", ci(0), cstr("n")) : zero(t), mem);
+    }
+}
+static void gen_set(Stmt *s) {
+    Sym *root = root_of(s->a);
+    if (s->n && root->kind != Y_CELL) error_at(s->pos, "'keeping' only makes sense for variables in a bond");
+    V keep = NULL;
+    if (s->n) {
+        keep = alloca_(LLVMArrayType2(ptr, (unsigned)s->n));
+        for (int i = 0; i < s->n; i++) {
+            Sym *k = lookup(s->names[i]);
+            if (!k || k->kind != Y_CELL) error_at(s->npos[i], "%s isn't a variable in a bond", s->names[i]);
+            if (k == root) error_at(s->npos[i], "%s is the variable being changed, so it can't also stay the same", s->names[i]);
+            LLVMBuildStore(B, k->v, offset(keep, 8L * i));
+        }
+    }
+    Type *hint = s->a->kind == E_ID ? root->t : NULL;
+    if (s->a->kind == E_INDEX && s->a->a->kind == E_ID && root->t->k == K_LIST) hint = root->t->elem;
+    Val v = s->op ? arith(s->op, value(s->a, NULL), value(s->b, NULL), s->a->pos) : value(s->b, hint);
+    Place p = open_place(s->a);
+    V x = coerce(v, p.t, s->b->pos);
+    LLVMBuildStore(B, s->op ? x : own(x, p.t, s->b), p.addr);
+    close_place(p, keep, s->n);
+}
+static void gen_for(Stmt *s) {
+    if (s->n > 1) error_at(s->npos[1], "for uses one variable");
+    BB loop = block("for"), body = block("forbody"), next = block("fornext"), end = block("forend");
+    bool range = s->a->kind == E_RANGE;
+    V lo = ci(0), hi, data = NULL; Val l = {0};
+    if (range) { lo = as_int(s->a->a); hi = as_int(s->a->b); if (!s->a->op) hi = LLVMBuildAdd(B, hi, ci(1), ""); }
+    else {
+        l = value(s->a, NULL);
+        if (l.t->k != K_LIST) error_at(s->a->pos, "for goes through a list or a range like 1..10, but this is %s", l.t->name);
+        hi = load(i64, l.v); data = load(ptr, offset(l.v, 16));
+    }
+    V i = alloca_(i64);
+    LLVMBuildStore(B, lo, i);
+    LLVMBuildBr(B, loop); at(loop);
+    V iv = load(i64, i);
+    LLVMBuildCondBr(B, LLVMBuildICmp(B, LLVMIntSLT, iv, hi, ""), body, end);
+    at(body);
+    Sym *scope = cx.scope; int old = cx.block; BB ob = cx.brk, oc = cx.cont;
+    cx.block = next_block++; cx.brk = end; cx.cont = next;
+    V x;
+    if (range) x = int_num(iv);
+    else { V o = LLVMBuildMul(B, iv, ci(stride(l.t->elem)), ""); x = load(l.t->elem->ll, LLVMBuildGEP2(B, i8, data, &o, 1, "")); }
+    declare(s->names[0], range ? &NUM : l.t->elem, Y_VALUE, x, true, s->npos[0]);
+    gen_block(s->body);
+    cx.scope = scope; cx.block = old; cx.brk = ob; cx.cont = oc;
+    LLVMBuildBr(B, next); at(next);
+    LLVMBuildStore(B, LLVMBuildAdd(B, load(i64, i), ci(1), ""), i);
+    LLVMBuildBr(B, loop);
+    at(end);
+}
+static void gen_stmt(Stmt *s) {
+    set_line(s->pos);
+    switch (s->kind) {
+        case S_VAR: gen_var(s); break;
+        case S_LET: {
+            Type *t = s->type ? resolve(s->type, false) : NULL;
+            Val v = value(s->a, t);
+            if (!t) t = v.t;
+            if (t->k == K_EMPTY) error_at(s->a->pos, "I can't tell what goes in this empty list");
+            V x = own(coerce(v, t, s->a->pos), t, s->a), mem = storage(t, false, s->names[0]);
+            LLVMBuildStore(B, x, mem);
+            declare(s->names[0], t, Y_MEM, mem, true, s->npos[0]);
+            break;
+        }
+        case S_BOND: gen_bond(s); break;
+        case S_SET: gen_set(s); break;
+        case S_IF: {
+            V c = as(s->a, &BOOL);
+            BB yes = block("then"), no = block("else"), end = block("end");
+            LLVMBuildCondBr(B, c, yes, no);
+            at(yes); gen_block(s->body); LLVMBuildBr(B, end);
+            at(no);
+            if (s->other) { if (s->other->kind == S_IF) gen_stmt(s->other); else gen_block(s->other); }
+            LLVMBuildBr(B, end);
+            at(end);
+            break;
+        }
+        case S_WHILE: case S_REPEAT: {
+            BB test = block("test"), body = block("loop"), end = block("end"), ob = cx.brk, oc = cx.cont;
+            LLVMBuildBr(B, s->kind == S_WHILE ? test : body);
+            if (s->kind == S_WHILE) { at(test); set_line(s->pos); V c = as(s->a, &BOOL); LLVMBuildCondBr(B, c, body, end); }
+            at(body);
+            cx.brk = end; cx.cont = test;
+            Sym *scope = cx.scope; int old = cx.block;
+            cx.block = next_block++;
+            for (int i = 0; i < s->body->nlist; i++) gen_stmt(s->body->list[i]);
+            LLVMBuildBr(B, test);
+            if (s->kind == S_REPEAT) { at(test); V c = as(s->a, &BOOL); LLVMBuildCondBr(B, c, end, body); }
+            cx.scope = scope; cx.block = old; cx.brk = ob; cx.cont = oc;
+            at(end);
+            break;
+        }
+        case S_FOR: gen_for(s); break;
+        case S_RETURN: {
+            if (cx.top) error_at(s->pos, "return only works inside a function");
+            if (cx.ret->k == K_NONE) { if (s->a) error_at(s->a->pos, "this function doesn't return anything; add -> type after its parameters"); LLVMBuildRetVoid(B); }
+            else {
+                if (!s->a) error_at(s->pos, "this function must return %s", cx.ret->name);
+                LLVMBuildRet(B, own(as(s->a, cx.ret), cx.ret, s->a));
+            }
+            at(block("dead"));
+            break;
+        }
+        case S_BREAK: case S_CONTINUE:
+            if (!cx.brk) error_at(s->pos, "%s only works inside a loop", s->kind == S_BREAK ? "break" : "continue");
+            LLVMBuildBr(B, s->kind == S_BREAK ? cx.brk : cx.cont);
+            at(block("dead"));
+            break;
+        case S_REWIND: {
+            V n = s->a ? as_int(s->a) : ci(1);
+            for (int i = 0; i < s->n; i++) {
+                Expr id = {.kind = E_ID, .s = s->names[i], .pos = s->npos[i]};
+                RT("dn_rewind", cell_of(&id, "rewind")->v, n);
+            }
+            break;
+        }
+        case S_EXPR:
+            if (s->a->kind != E_CALL) error_at(s->a->pos, "this value isn't used; did you mean print(...) or an assignment with = ?");
+            gen(s->a, NULL);
+            break;
+        case S_BLOCK: gen_block(s); break;
+    }
+}
+
+// ---------- purity: divide halves may run at the same time ----------
+static Pos bad_pos; static const char *bad_why;
+static bool pure_func(Func *f);
+static bool impure(Pos p, const char *why) { bad_pos = p; bad_why = why; return false; }
+static bool pure_expr(Expr *e) {
+    if (!e) return true;
+    if (e->kind == E_CALL) {
+        if (e->a->kind == E_FIELD) {
+            if (e->a->a->kind == E_ID && is_game(e->a->a->s)) return impure(e->pos, "uses the game window");
+        } else {
+            const char *n = e->a->s;
+            Func *f = find_func(n);
+            if (f ? !pure_func(f) : (!strcmp(n, "print") || !strcmp(n, "input") || !strcmp(n, "random"))) return f ? false : impure(e->pos, fmt_str("uses %s", n));
+            for (int i = 0; i < e->n; i++) if (e->args[i]->kind == E_ID && (f = find_func(e->args[i]->s)) && !pure_func(f)) return false;
+        }
+    }
+    if (!pure_expr(e->a) || !pure_expr(e->b) || !pure_expr(e->c)) return false;
+    for (int i = 0; i < e->n; i++) if (!pure_expr(e->args[i])) return false;
+    return true;
+}
+static void local_names(Stmt *s, NameList **l) {
+    if (!s) return;
+    if (s->kind == S_VAR) for (int i = 0; i < s->n; i++) { NameList *n = xalloc(sizeof *n); n->name = s->names[i]; n->next = *l; *l = n; }
+    local_names(s->body, l); local_names(s->other, l);
+    for (int i = 0; i < s->nlist; i++) local_names(s->list[i], l);
+}
+static bool changes_local(Expr *e, NameList *l) { while (e->kind == E_INDEX || e->kind == E_FIELD) e = e->a; return e->kind != E_ID || in_list(l, e->s); }
+static bool pure_stmt(Stmt *s, NameList *l) {
+    if (!s) return true;
+    if (s->kind == S_BOND || s->kind == S_REWIND || s->remember) return impure(s->pos, "uses bonds or memory");
+    if (s->kind == S_SET && !changes_local(s->a, l)) return impure(s->pos, "changes a shared variable");
+    if (s->kind == S_EXPR && s->a->kind == E_CALL && s->a->a->kind == E_FIELD && !changes_local(s->a->a->a, l)) return impure(s->pos, "changes a shared variable");
+    if (!pure_expr(s->a) || !pure_expr(s->b) || !pure_stmt(s->body, l) || !pure_stmt(s->other, l)) return false;
+    for (int i = 0; i < s->nlist; i++) if (!pure_stmt(s->list[i], l)) return false;
+    return true;
+}
+static bool pure_func(Func *f) {
+    if (f->pure == 1 || f->pure == 2) return true;   // 1: already being checked further up
+    if (f->pure == 3) return impure(f->pos, "prints, reads input, or changes shared variables");
+    f->pure = 1;
+    NameList *l = NULL;
+    Stmt *b[] = {f->body, f->none, f->one, f->two};
+    bool ok = pure_expr(f->expr);
+    for (int i = 0; i < 4; i++) local_names(b[i], &l);
+    for (int i = 0; i < 4 && ok; i++) ok = pure_stmt(b[i], l);
+    f->pure = ok ? 2 : 3;
+    return ok;
+}
+
+// ---------- functions ----------
+static LT fn_type(Func *f, Type *ret, bool depth) {
+    LT *p = xalloc(sizeof(LT) * (size_t)(f->n + 1));
+    for (int i = 0; i < f->n; i++) p[i] = resolve(f->ptypes[i], f->kind == F_EXTERN)->ll;
+    if (depth) p[f->n] = i32;
+    return LLVMFunctionType(ret->ll, p, (unsigned)f->n + depth, false);
+}
+static void finish_body(Func *f) {
+    if (cx.ret->k == K_NONE) LLVMBuildRetVoid(B);
+    else {
+        RT("dn_fail_msg", cstr(fmt_str("%s ended without returning a value", f->name)));
+        LLVMBuildUnreachable(B);
+    }
+}
+static void bind_params(Func *f, V fn) {
+    for (int i = 0; i < f->n; i++) declare(f->params[i], resolve(f->ptypes[i], false), Y_VALUE, LLVMGetParam(fn, (unsigned)i), true, f->pos);
+}
+static void gen_fn(Func *f) {
+    V fn = user_fn(f);
+    Ctx old = enter(fn, ((Inst *)f->cg)->ret);
+    cx.lines = true;
+    find_bonded(f->body, &cx.bonded);
+    bind_params(f, fn);
+    gen_block(f->body);
+    finish_body(f);
+    leave(old);
+}
+static void gen_divide(Func *f) {
+    Inst *in = f->cg;
+    Type *lt = resolve(f->ptypes[0], false), *ret = in->ret, *el = lt->elem;
+    if (!pure_func(f)) error_at(bad_pos, "divide %s can't be used like this: its halves may run at the same time, but this %s", f->name, bad_why);
+    V impl = LLVMAddFunction(M, fmt_str("d_%s", f->name), fn_type(f, ret, true));
+    LT impl_t = LLVMGlobalGetValueType(impl);
+    unsigned n = (unsigned)f->n;
+    V *a = xalloc(sizeof(V) * (n + 1));
+
+    Ctx old = enter(in->fn, ret);   // public entry
+    for (unsigned i = 0; i < n; i++) a[i] = LLVMGetParam(in->fn, i);
+    a[n] = call_rt("dn_par_depth", 0, NULL);
+    LLVMBuildRet(B, LLVMBuildCall2(B, impl_t, impl, a, n + 1, ""));
+    leave(old);
+
+    // job = { result, parameters..., depth }
+    LT *jf = xalloc(sizeof(LT) * (n + 2));
+    jf[0] = ret->ll;
+    LLVMGetParamTypes(impl_t, jf + 1);
+    LT job = LLVMStructTypeInContext(C, jf, n + 2, false);
+    V thunk = LLVMAddFunction(M, "job", LLVMFunctionType(tvoid, &ptr, 1, false));
+    old = enter(thunk, &NONE);
+    V jp = LLVMGetParam(thunk, 0);
+    for (unsigned i = 0; i <= n; i++) a[i] = load(jf[i + 1], LLVMBuildStructGEP2(B, job, jp, i + 1, ""));
+    LLVMBuildStore(B, LLVMBuildCall2(B, impl_t, impl, a, n + 1, ""), LLVMBuildStructGEP2(B, job, jp, 0, ""));
+    LLVMBuildRetVoid(B);
+    leave(old);
+
+    old = enter(impl, ret);
+    V list = LLVMGetParam(impl, 0), depth = LLVMGetParam(impl, n), len = load(i64, list), data = load(ptr, offset(list, 16));
+    BB none = block("none"), one = block("one"), two = block("two"), seq = block("seq"), par = block("par"), both = block("both");
+    V sw = LLVMBuildSwitch(B, len, two, 2);
+    LLVMAddCase(sw, ci(0), none); LLVMAddCase(sw, ci(1), one);
+    bind_params(f, impl);
+    Sym *scope = cx.scope;
+    at(none);
+    if (f->none) gen_block(f->none);
+    else { RT("dn_fail_msg", cstr(fmt_str("%s was given an empty list and has no 'none' case", f->name))); LLVMBuildUnreachable(B); at(block("dead")); }
+    finish_body(f);
+    at(one);
+    cx.block = next_block++;
+    declare(f->onev, el, Y_VALUE, load(el->ll, data), true, f->pos);
+    gen_block(f->one); finish_body(f);
+    cx.scope = scope;
+
+    at(two);
+    V half = LLVMBuildLShr(B, len, ci(1), ""), rest = LLVMBuildSub(B, len, half, ""), off = LLVMBuildMul(B, half, ci(stride(el)), "");
+    V part_[2] = {alloca_(tlist), alloca_(tlist)}, jobs[2] = {alloca_(job), alloca_(job)};
+    V lens[2] = {half, rest}, datas[2] = {data, LLVMBuildGEP2(B, i8, data, &off, 1, "")};
+    for (int i = 0; i < 2; i++) {
+        LLVMBuildStore(B, lens[i], part_[i]); LLVMBuildStore(B, lens[i], offset(part_[i], 8)); LLVMBuildStore(B, datas[i], offset(part_[i], 16));
+    }
+    V go = LLVMBuildAnd(B, LLVMBuildICmp(B, LLVMIntSGT, depth, ci32(0), ""), LLVMBuildICmp(B, LLVMIntSGE, len, ci(512), ""), "");
+    LLVMBuildCondBr(B, go, par, seq);
+    V res[2][2];
+    for (unsigned i = 1; i < n; i++) a[i] = LLVMGetParam(impl, i);
+    at(seq);
+    a[n] = ci32(0);
+    for (int i = 0; i < 2; i++) { a[0] = part_[i]; res[0][i] = LLVMBuildCall2(B, impl_t, impl, a, n + 1, ""); }
+    LLVMBuildBr(B, both);
+    at(par);
+    a[n] = LLVMBuildSub(B, depth, ci32(1), "");
+    for (int i = 0; i < 2; i++) { a[0] = part_[i]; for (unsigned j = 0; j <= n; j++) LLVMBuildStore(B, a[j], LLVMBuildStructGEP2(B, job, jobs[i], j + 1, "")); }
+    RT("dn_parallel", thunk, jobs[0], jobs[1]);
+    for (int i = 0; i < 2; i++) res[1][i] = load(ret->ll, jobs[i]);
+    LLVMBuildBr(B, both);
+    at(both);
+    V r[2];
+    for (int i = 0; i < 2; i++) { r[i] = LLVMBuildPhi(B, ret->ll, ""); LLVMAddIncoming(r[i], (V[]){res[0][i], res[1][i]}, (BB[]){seq, par}, 2); }
+    cx.block = next_block++;
+    declare(f->lv, ret, Y_VALUE, r[0], true, f->pos);
+    declare(f->rv, ret, Y_VALUE, r[1], true, f->pos);
+    gen_block(f->two); finish_body(f);
+    leave(old);
+}
+
+// ---------- driver ----------
+static void setup_types(void) {
+    i1 = LLVMInt1TypeInContext(C); i8 = LLVMInt8TypeInContext(C); i32 = LLVMInt32TypeInContext(C); i64 = LLVMInt64TypeInContext(C);
+    f64 = LLVMDoubleTypeInContext(C); ptr = LLVMPointerTypeInContext(C, 0); tvoid = LLVMVoidTypeInContext(C);
+    tnum = LLVMStructTypeInContext(C, (LT[]){i64, i64}, 2, false);
+    tvec2 = LLVMStructTypeInContext(C, (LT[]){f64, f64}, 2, false);
+    tlist = LLVMStructTypeInContext(C, (LT[]){i64, i64, ptr}, 3, false);
+    tcell = LLVMArrayType2(i64, 16);
+    NONE.ll = tvoid; NUM.ll = tnum; REAL.ll = f64; BOOL.ll = i1; TEXT.ll = ptr; VEC2.ll = tvec2; MAT.ll = ptr; EMPTY.ll = ptr;
+    CINT.ll = i32; CFLOAT.ll = LLVMFloatTypeInContext(C);
+}
+static void check_llvm(LLVMBool bad, char *msg, const char *what) { if (bad) { fprintf(stderr, "denic: %s: %s\n", what, msg); exit(1); } }
+
+LinkInfo codegen(Program *p, const char *runtime_bc, const char *obj, const char *ir) {
+    char *msg = NULL;
+    C = LLVMContextCreate();
+    LLVMMemoryBufferRef buf;
+    check_llvm(LLVMCreateMemoryBufferWithContentsOfFile(runtime_bc, &buf, &msg), msg, "can't read the runtime");
+    check_llvm(LLVMParseIRInContext(C, buf, &M, &msg), msg, "can't load the runtime");
+    B = LLVMCreateBuilderInContext(C);
+    setup_types();
+    dn_line = LLVMGetNamedGlobal(M, "dn_line");
+
+    for (Func *f = p->funcs; f; f = f->next) {
+        if (f->kind == F_MATH) continue;
+        Inst *in = xalloc(sizeof *in);
+        in->ret = resolve(f->ret, f->kind == F_EXTERN); in->done = true;
+        in->fn = f->kind == F_EXTERN ? LLVMGetNamedFunction(M, f->name) : NULL;
+        if (in->fn && LLVMGlobalGetValueType(in->fn) != fn_type(f, in->ret, false)) error_at(f->pos, "this doesn't match how DeniC already uses %s", f->name);
+        if (!in->fn) in->fn = LLVMAddFunction(M, f->kind == F_EXTERN ? f->name : fmt_str("u_%s", f->name), fn_type(f, in->ret, false));
+        f->cg = in;
+        if (f->kind == F_EXTERN && info.nlibs < 32) info.libs[info.nlibs++] = f->lib;
+    }
+    V top = LLVMGetNamedFunction(M, "denic_main");
+    Ctx old = enter(top, &NONE);
+    cx.top = cx.lines = true; cx.block = 0;
+    find_bonded(p->top, &cx.bonded);
+    for (int i = 0; i < p->top->nlist; i++) gen_stmt(p->top->list[i]);
+    Func *m = find_func("main");
+    if (m && m->kind == F_FN) {
+        if (m->n) error_at(m->pos, "main takes no parameters");
+        LLVMBuildCall2(B, LLVMGlobalGetValueType(user_fn(m)), user_fn(m), NULL, 0, "");
+    }
+    LLVMBuildRetVoid(B);
+    leave(old);
+    for (Func *f = p->funcs; f; f = f->next) {
+        if (f->kind == F_FN) gen_fn(f);
+        if (f->kind == F_DIVIDE) gen_divide(f);
+    }
+    for (V f = LLVMGetFirstFunction(M); f; f = LLVMGetNextFunction(f)) {
+        size_t n;
+        if (!LLVMIsDeclaration(f) && strcmp(LLVMGetValueName2(f, &n), "main")) LLVMSetLinkage(f, LLVMInternalLinkage);
+    }
+    check_llvm(LLVMVerifyModule(M, LLVMReturnStatusAction, &msg), msg, "internal error (please report this program)");
+
+    LLVMInitializeNativeTarget(); LLVMInitializeNativeAsmPrinter();
+    char *triple = LLVMGetDefaultTargetTriple();
+    LLVMTargetRef target;
+    check_llvm(LLVMGetTargetFromTriple(triple, &target, &msg), msg, "no target");
+    LLVMTargetMachineRef tm = LLVMCreateTargetMachine(target, triple, "generic", "", LLVMCodeGenLevelDefault, LLVMRelocPIC, LLVMCodeModelDefault);
+    LLVMPassBuilderOptionsRef opt = LLVMCreatePassBuilderOptions();
+    LLVMErrorRef err = LLVMRunPasses(M, "default<O2>", tm, opt);
+    if (err) { fprintf(stderr, "denic: %s\n", LLVMGetErrorMessage(err)); exit(1); }
+    if (ir) check_llvm(LLVMPrintModuleToFile(M, ir, &msg), msg, "can't write IR");
+    else check_llvm(LLVMTargetMachineEmitToFile(tm, M, (char *)obj, LLVMObjectFile, &msg), msg, "can't write the program");
+    return info;
+}

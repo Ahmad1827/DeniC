@@ -1,0 +1,11 @@
+// Draws a function with its first and second derivative. Move the mouse to read values.
+//   build/denic run examples/plot.denic             opens a window
+//   build/denic run examples/plot.denic wave.png    saves a picture
+
+f(x) = sin(x) * exp(-x / 5)
+
+print("f(x)   =", formula(f))
+print("f'(x)  =", formula(f'))
+
+if args().len > 0 { plot(f, f', f'', 0, 15, args()[0]) }
+else { plot(f, f', f'', 0, 15) }

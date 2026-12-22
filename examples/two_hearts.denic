@@ -5,6 +5,7 @@
 //   SPACE        change who holds on
 //   LEFT RIGHT   swing            UP DOWN   shorter or longer bond
 //   R            hold to turn back time
+//   TAB          let the hearts find the way themselves
 //   Y            ask why (the answer appears in the terminal)
 
 let message = "Two halves, one heart."
@@ -76,6 +77,14 @@ var number = 1
 var taken: [real] = [-1, -1, -1]     // when each star was caught, or -1
 var steps = 0                        // how far back time can turn in this level
 var caught = false
+var helping = false
+var doubt: real = 0                  // grows when the hearts get stuck, so they try something else
+var since: real = 0                  // when they last made progress
+var ticks = 0
+var best_score: real = 0
+var best_change = false
+var best_side: real = 0
+var returning = 0                    // steps still to turn back while helping
 var done = false
 var beat: real = 0
 
@@ -93,6 +102,9 @@ fn start(n: num) {
     push = 0
     steps = 0
     caught = false
+    doubt = 0
+    since = time
+    returning = 0
 }
 fn flyer() -> vec2 { return if flying == 0 then red else pink }
 fn holder() -> vec2 { return if flying == 0 then pink else red }
@@ -117,6 +129,60 @@ fn hurt() -> bool {
     return false
 }
 
+// ---------- the hearts think ahead ----------
+
+// Where the hearts want to go next.
+fn target() -> vec2 {
+    for i in 0..<stage.stars.len { if taken[i] < 0 { return stage.stars[i] } }
+    return stage.home
+}
+// How good is it to swap now (or not) and push this way? Try it, look, and come back.
+fn promise(change: bool, side: real, goal: vec2) -> real {
+    imagine {
+        if change { swap() }
+        push = side
+        var best: real = 100000
+        for i in 1..20 {
+            flow 1/12                    // a full swing takes about this long
+            if hurt() { return if i < 6 then 90000 - i else best + 400 }
+            let p = flyer()
+            if dist(p, goal) < 34 { return i - 1000 }
+            // a good place to hold on is near the goal, and high enough to swing from
+            if can_hold() { best = min(best, abs(p.x - goal.x) + 1.6 * max(0, p.y - goal.y + 90) + max(0, 60 - p.y) + 3 * i) }
+        }
+        return best
+    }
+    return 0
+}
+// One idea per frame: swap or not, and push left, nowhere or right. After six, do the best one.
+fn think() {
+    let idea = ticks % 6
+    ticks += 1
+    if idea == 0 { best_score = 1000000 }
+    let change = idea >= 3
+    if not change or can_hold() {
+        let side = (idea % 3 - 1) * 260
+        let score = promise(change, side, target()) + (if change then 12 else 0) + random() * doubt
+        if score < best_score {
+            best_score = score
+            best_change = change
+            best_side = side
+        }
+    }
+    if idea == 5 {
+        if best_change and can_hold() { swap() }
+        push = best_side
+    }
+}
+// Hurt, or going nowhere? Then go back a little further each time.
+fn reconsider() {
+    if returning == 0 and (caught or time - since > 9) {
+        doubt = min(doubt + 40, 240)
+        returning = min(steps, 200 + round(doubt) * 5)
+        since = time
+    }
+}
+
 // ---------- one moment ----------
 
 fn turn_back(n: num) {
@@ -124,13 +190,18 @@ fn turn_back(n: num) {
     steps -= n
     caught = false
     for i in 0..<taken.len { if taken[i] > time { taken[i] = -1 } }
+    since = min(since, time)
 }
 fn step(dt: real) {
     flow dt
     steps = min(steps + 1, 1700)
     if hurt() { caught = true }
     for i in 0..<stage.stars.len {
-        if taken[i] < 0 and min(dist(red, stage.stars[i]), dist(pink, stage.stars[i])) < 32 { taken[i] = time }
+        if taken[i] < 0 and min(dist(red, stage.stars[i]), dist(pink, stage.stars[i])) < 32 {
+            taken[i] = time
+            since = time
+            doubt = 0
+        }
     }
 }
 fn arrived() -> bool { return not caught and stars_left() == 0 and min(dist(red, stage.home), dist(pink, stage.home)) < 42 }
@@ -143,9 +214,14 @@ fn centered(s: text, y: real, size: real, color: text) {
 fn on_screen(p: vec2) -> vec2 { return p - vec2(camera, 0) }
 
 fn controls() {
+    if key.pressed("tab") { helping = not helping }
     if key.pressed("y") { why camera, pink }
     if key.down("up") { rope -= 2 }          // stops at 70 by itself
     if key.down("down") { rope += 2 }
+    if helping {
+        think()
+        return
+    }
     push = 0
     if key.down("left") { push = -260 }
     if key.down("right") { push = 260 }
@@ -213,8 +289,12 @@ fn hearts() {
     draw.heart(on_screen(pink), size, if caught then "gray" else "pink")
 }
 fn play(dt: real) {
-    let back = key.down("r") and steps > 0
-    if back { turn_back(min(steps, 3)) } else if not caught {
+    if helping { reconsider() } else { returning = 0 }
+    let back = steps > 0 and (key.down("r") or returning > 0)
+    if back {
+        turn_back(min(steps, 3))
+        returning = max(0, returning - 3)
+    } else if not caught {
         controls()
         let left = stars_left()
         step(dt)
@@ -228,6 +308,7 @@ fn play(dt: real) {
     draw.text("{number}. {stage.name}", vec2(18, 16), 20, "#cbbfe0")
     draw.text("stars {taken.len - stars_left()} of {taken.len}", vec2(18, 42), 20, "yellow")
     if back { centered("turning back time", 20, 20, "#8fb8ff") }
+    else if helping { centered("the hearts find their way", 20, 20, "pink") }
     if caught { centered("Ouch. Hold R to turn back time.", 540, 26, "yellow") }
     else if number == 1 { centered("SPACE: the other heart holds on.   LEFT and RIGHT: swing.", 556, 20, "#cbbfe0") }
     if arrived() {

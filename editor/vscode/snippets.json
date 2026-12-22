@@ -1,0 +1,92 @@
+{
+  "Bond": {
+    "prefix": "bond",
+    "body": [
+      "bond ${1:f} == ${2:c * 9/5 + 32}"
+    ],
+    "description": "An equation that stays true"
+  },
+  "Limit": {
+    "prefix": "limit",
+    "body": [
+      "bond ${1:0} <= ${2:x} <= ${3:100}"
+    ],
+    "description": "A limit that always holds"
+  },
+  "Wish": {
+    "prefix": "wish",
+    "body": [
+      "wish ${1:x} == ${2:target}"
+    ],
+    "description": "Holds when it can"
+  },
+  "Imagine": {
+    "prefix": "imagine",
+    "body": [
+      "imagine {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Try a future, then come back"
+  },
+  "Imagine or else": {
+    "prefix": "imagine else",
+    "body": [
+      "imagine {",
+      "\t$1",
+      "} else {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Try something that may be impossible"
+  },
+  "Motion": {
+    "prefix": "motion",
+    "body": [
+      "bond ${1:pos}' == ${2:vel}",
+      "bond ${2:vel}' == ${3:-9.8}"
+    ],
+    "description": "Position and speed that change with time"
+  },
+  "Struct with a bond": {
+    "prefix": "struct",
+    "body": [
+      "struct ${1:Circle} {",
+      "\t${2:r, area}: real",
+      "\tbond ${3:area == pi * r^2}",
+      "}"
+    ],
+    "description": "A type with a living equation"
+  },
+  "Function": {
+    "prefix": "fn",
+    "body": [
+      "fn ${1:name}(${2:x: num}) -> ${3:num} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "A function"
+  },
+  "Divide": {
+    "prefix": "divide",
+    "body": [
+      "divide ${1:total}(a: [num]) -> num {",
+      "\tnone => 0",
+      "\tone x => x",
+      "\ttwo l, r => ${2:l + r}",
+      "}"
+    ],
+    "description": "Solve two halves and join them"
+  },
+  "Game": {
+    "prefix": "game",
+    "body": [
+      "window.start(${1:800}, ${2:600}, \"${3:Title}\")",
+      "while window.open() {",
+      "\tdraw.clear(\"black\")",
+      "\t$0",
+      "}"
+    ],
+    "description": "A game window"
+  }
+}

@@ -1,128 +1,258 @@
-// Two Hearts: a small puzzle game for Denisa.
+// Two Hearts: a game for Denisa.
 //
-// The two hearts are bonded: move one, and the other mirrors it.
-// WASD moves the left heart, the arrow keys move the right one.
-// Touched a thorn? Hold SPACE to rewind time.
+// Two hearts, one bond. While one holds on, the other one flies.
+//
+//   SPACE        change who holds on
+//   LEFT RIGHT   swing            UP DOWN   shorter or longer bond
+//   R            hold to turn back time
+//   Y            ask why (the answer appears in the terminal)
 
 let message = "Two halves, one heart."
 let signature = "For Denisa, with all my love."
 
 let W = 900
 let H = 600
-let R = 14
-let speed = 190
 
-// The heart of the game: four variables, two bonds, and memory.
-remember 1200 var mx: real = 60
-remember 1200 var my: real = 300
-var hx, hy: real
-bond hx == 900 - mx
-bond hy == my
+// ---------- the world: what is true ----------
 
-var level = 1
-var moves = 0          // steps we may rewind in this level
-var clock: real = 0
-var caught = false     // stays true until you rewind
+remember 1800 var time: real = 0     // the only thing that is remembered; the rest follows
 
-// Walls are [x, y, width, height]
-fn walls(n: num) -> [[real]] {
-    if n == 1 { return [[200, 0, 20, 400], [560, 200, 20, 400]] }
-    if n == 2 { return [[130, 200, 20, 400], [250, 0, 20, 380], [530, 220, 20, 380]] }
-    return [[120, 0, 20, 250], [120, 350, 20, 250], [660, 0, 20, 420], [330, 180, 20, 420], [480, 0, 20, 90]]
+var red = vec2(200, 260)
+var pink = vec2(110, 330)
+var red_speed = vec2(0, 0)
+var pink_speed = vec2(0, 0)
+var flying = 1                       // 0: red flies, 1: pink flies
+var rope: real = 130
+var push: real = 0
+var wind: real
+var world: real = 1500
+var camera: real
+
+// A spring towards the other heart, a little air, wind and gravity.
+fn pull(me: vec2, other: vec2, speed: vec2, rope: real, sideways: real) -> vec2 {
+    let d = dist(me, other)
+    let spring = if d < 1 then vec2(0, 0) else (other - me) * (28 * (d - rope) / d)
+    return spring - speed * 0.12 + vec2(sideways, 520)
 }
-// Thorns are [x, y, distance, speed, sideways?]
-fn thorns(n: num) -> [[real]] {
-    if n == 1 { return [] }
-    if n == 2 { return [[200, 300, 220, 1.6, 0], [590, 300, 200, 1.3, 0]] }
-    return [[180, 300, 230, 1.7, 0], [285, 500, 45, 2.2, 1], [610, 300, 240, 1.4, 0], [530, 130, 40, 1.9, 1]]
+
+bond time' == 1
+bond wind == 25 * sin(time)
+bond red' == red_speed
+bond pink' == pink_speed
+bond red_speed' == if flying == 0 then pull(red, pink, red_speed, rope, push + wind) else vec2(0, 0)
+bond pink_speed' == if flying == 1 then pull(pink, red, pink_speed, rope, push + wind) else vec2(0, 0)
+
+bond 70 <= rope <= 200
+bond 0 <= camera <= world - W        // the camera never leaves the world,
+wish camera == (red.x + pink.x - W) / 2   // but would like to keep both hearts in the middle
+
+// ---------- levels ----------
+
+struct Box {
+    x, y, w, h: real
+    right, bottom: real
+    bond right == x + w
+    bond bottom == y + h
 }
-fn thorn_at(t: [real]) -> vec2 {
-    let swing = t[2] * sin(clock * t[3])
-    return if t[4] == 1 then vec2(t[0] + swing, t[1]) else vec2(t[0], t[1] + swing)
-}
-fn blocked(p: vec2) -> bool {
-    if p.x < R or p.x > W - R or p.y < R or p.y > H - R { return true }
-    for w in walls(level) {
-        let near = vec2(max(w[0], min(p.x, w[0] + w[2])), max(w[1], min(p.y, w[1] + w[3])))
-        if dist(p, near) < R { return true }
+struct Thorn { place: vec2, swing: vec2, pace: real }
+struct Level { name: text, world: real, stars: [vec2], hedges: [Box], thorns: [Thorn], home: vec2 }
+
+fn level(n: num) -> Level {
+    if n == 1 {
+        return Level("Hold on, let go", 1500, [vec2(480, 330), vec2(760, 260), vec2(1060, 330)], [], [], vec2(1360, 270))
     }
-    return false
+    if n == 2 {
+        return Level("Through the hedge", 2000, [vec2(520, 330), vec2(980, 250), vec2(1500, 340)],
+            [Box(720, 0, 36, 170), Box(720, 470, 36, 130), Box(1240, 0, 36, 200), Box(1240, 500, 36, 100)], [], vec2(1850, 280))
+    }
+    return Level("Among the thorns", 2400, [vec2(560, 300), vec2(1000, 340), vec2(1460, 260), vec2(1880, 320)],
+        [Box(1220, 0, 36, 170), Box(1220, 490, 36, 110)],
+        [Thorn(vec2(780, 120), vec2(0, 90), 1.3), Thorn(vec2(780, 520), vec2(60, 0), 1.7), Thorn(vec2(1690, 70), vec2(0, 60), 1.1), Thorn(vec2(1690, 575), vec2(60, 0), 1.5)],
+        vec2(2250, 280))
 }
+
+var stage = level(1)
+var number = 1
+var taken: [real] = [-1, -1, -1]     // when each star was caught, or -1
+var steps = 0                        // how far back time can turn in this level
+var caught = false
+var done = false
+var beat: real = 0
+
+fn start(n: num) {
+    number = n
+    stage = level(n)
+    world = stage.world
+    taken = fill(stage.stars.len, real(-1))
+    red = vec2(200, 260)
+    pink = vec2(110, 330)
+    red_speed = vec2(0, 0)
+    pink_speed = vec2(0, 0)
+    flying = 1
+    rope = 130
+    push = 0
+    steps = 0
+    caught = false
+}
+fn flyer() -> vec2 { return if flying == 0 then red else pink }
+fn holder() -> vec2 { return if flying == 0 then pink else red }
+fn thorn_at(t: Thorn) -> vec2 { return t.place + t.swing * sin(time * t.pace) }
+fn stars_left() -> num { return taken.filter(x => x < 0).len }
+
+fn swap() {
+    if flying == 0 { red_speed = vec2(0, 0) } else { pink_speed = vec2(0, 0) }
+    flying = 1 - flying
+}
+fn can_hold() -> bool { let p = flyer()
+    return 20 <= p.y <= H - 20 and 20 <= p.x <= world - 20 }
+
 fn hurt() -> bool {
-    for t in thorns(level) {
-        let p = thorn_at(t)
-        if dist(p, vec2(mx, my)) < R + 11 or dist(p, vec2(hx, hy)) < R + 11 { return true }
+    if flyer().y > H + 60 { return true }
+    for p in [red, pink] {
+        for b in stage.hedges {
+            if dist(p, vec2(max(b.x, min(p.x, b.right)), max(b.y, min(p.y, b.bottom)))) < 13 { return true }
+        }
+        for t in stage.thorns { if dist(p, thorn_at(t)) < 26 { return true } }
     }
     return false
 }
-fn axis(minus: text, plus: text) -> num {
-    var d = 0
-    if key.down(minus) { d -= 1 }
-    if key.down(plus) { d += 1 }
-    return d
+
+// ---------- one moment ----------
+
+fn turn_back(n: num) {
+    rewind time by n                 // hearts, speeds, wind and camera: all of it follows
+    steps -= n
+    caught = false
+    for i in 0..<taken.len { if taken[i] > time { taken[i] = -1 } }
 }
+fn step(dt: real) {
+    flow dt
+    steps = min(steps + 1, 1700)
+    if hurt() { caught = true }
+    for i in 0..<stage.stars.len {
+        if taken[i] < 0 and min(dist(red, stage.stars[i]), dist(pink, stage.stars[i])) < 32 { taken[i] = time }
+    }
+}
+fn arrived() -> bool { return not caught and stars_left() == 0 and min(dist(red, stage.home), dist(pink, stage.home)) < 42 }
+
+// ==================== the window ====================
+
 fn centered(s: text, y: real, size: real, color: text) {
     draw.text(s, vec2((W - draw.text_width(s, size)) / 2, y), size, color)
 }
+fn on_screen(p: vec2) -> vec2 { return p - vec2(camera, 0) }
 
-fn play(dt: real) {
-    clock += dt
-    let rewinding = key.down("space") and moves > 0
-    if rewinding { caught = false } else if moves > 0 and hurt() { caught = true }
-
-    if rewinding {
-        let n = min(moves, 3)
-        rewind mx, my by n         // hx and hy follow through their bonds
-        moves -= n
-    } else if not caught {
-        // Steer either heart: changing hx changes mx, and the other way round.
-        let old = vec2(mx, my)
-        let left = vec2(axis("a", "d"), axis("w", "s"))
-        let right = vec2(axis("left", "right"), axis("up", "down"))
-        let step = speed * dt
-        if norm(left) + norm(right) > 0 {
-            if left.x != 0 { mx += left.x * step } else { hx += right.x * step }
-            if blocked(vec2(mx, my)) or blocked(vec2(hx, hy)) { mx = old.x }
-            if left.y != 0 { my += left.y * step } else { hy += right.y * step }
-            if blocked(vec2(mx, my)) or blocked(vec2(hx, hy)) { my = old.y }
-            moves = min(moves + 1, 500)
-        }
-    }
-
-    draw.clear(if rewinding then "#1d2b4a" else "#241b2f")
-    draw.line(vec2(W / 2, 0), vec2(W / 2, H), 1, "#4a3b5c")
-    for w in walls(level) { draw.rect(vec2(w[0], w[1]), vec2(w[2], w[3]), "#6b5b8a") }
-    for t in thorns(level) {
-        draw.circle(thorn_at(t), 11, "orange")
-        draw.circle(thorn_at(t), 5, "yellow")
-    }
-    draw.heart(vec2(mx, my), 15, if caught then "gray" else "red")
-    draw.heart(vec2(hx, hy), 15, if caught then "gray" else "pink")
-    draw.text("level {level} of 3", vec2(16, 14), 20, "#b8a9c9")
-    if caught { centered("Ouch. Hold SPACE to rewind time.", 540, 24, "yellow") }
-    else if level == 1 { centered("WASD or arrow keys: bring the two hearts together", 560, 20, "#b8a9c9") }
-
-    if hx - mx < 34 {
-        level += 1
-        moves = 0
-        mx = 60
-        my = 300
-        clock = 0
+fn controls() {
+    if key.pressed("y") { why camera, pink }
+    if key.down("up") { rope -= 2 }          // stops at 70 by itself
+    if key.down("down") { rope += 2 }
+    push = 0
+    if key.down("left") { push = -260 }
+    if key.down("right") { push = 260 }
+    if (key.pressed("space") or mouse.pressed()) and can_hold() {
+        swap()
+        sound.tone(if flying == 0 then 392 else 523, 0.12)
     }
 }
-fn ending(dt: real) {
-    clock += dt
-    draw.clear("#241b2f")
-    for i in 0..<24 {
-        let a = i * tau / 24 + clock / 4
-        draw.heart(vec2(450 + 330 * cos(a), 290 + 250 * sin(a)), 9, if i % 2 == 0 then "red" else "pink")
+fn sky() {
+    draw.clear("#171226")
+    for i in 0..<70 {
+        let depth = 0.15 + (i % 5) * 0.08
+        let x = (i * i * 83 - camera * depth) % (W + 20)
+        draw.circle(vec2(x, (i * i * 47 + i * 131) % H), 1 + i % 3 / 2, "#ffffff{if i % 2 == 0 then "50" else "80"}")
     }
-    draw.heart(vec2(450, 210), 90 + 7 * sin(clock * 4), "red")
-    centered(message, 350, 36, "white")
-    centered(signature, 405, 24, "pink")
+}
+fn scenery() {
+    for b in stage.hedges {
+        draw.rect(on_screen(vec2(b.x, b.y)), vec2(b.w, b.h), "#3d6b52")
+        for k in 0..floor(b.h / 24) { draw.circle(on_screen(vec2(if k % 2 == 0 then b.x + 4 else b.right - 4, b.y + min(k * 24, b.h))), 12, "#4d8465") }
+    }
+    for t in stage.thorns {
+        let p = on_screen(thorn_at(t))
+        for k in 0..<8 {
+            let a = k * tau / 8 + time
+            draw.line(p, p + vec2(cos(a), sin(a)) * 19, 4, "orange")
+        }
+        draw.circle(p, 11, "#c8553d")
+    }
+    for i in 0..<stage.stars.len {
+        let p = on_screen(stage.stars[i])
+        if taken[i] < 0 {
+            draw.circle(p, 20 + 2 * sin(beat * 3 + i), "#ffd16630")
+            for k in 0..<5 {
+                let a = k * tau / 5 - pi / 2 + beat / 2
+                draw.triangle(p + vec2(cos(a), sin(a)) * 13, p + vec2(cos(a + 0.7), sin(a + 0.7)) * 6, p + vec2(cos(a - 0.7), sin(a - 0.7)) * 6, "yellow")
+            }
+            draw.circle(p, 6.5, "yellow")
+        }
+    }
+    let h = on_screen(stage.home)
+    let open = stars_left() == 0
+    draw.ring(h, 40, 43 + 2 * sin(beat * 4), if open then "pink" else "#ffffff30")
+    draw.heart(h, if open then 34 + 3 * sin(beat * 4) else 26, if open then "#ff8fb1a0" else "#ffffff20")
+}
+// The dots show where the flying heart will be, unless you do something about it.
+fn future() {
+    imagine {
+        for i in 1..24 {
+            flow 1/30
+            if hurt() {
+                draw.circle(on_screen(flyer()), 5, "orange")
+                break
+            }
+            if i % 2 == 0 { draw.circle(on_screen(flyer()), 3.2 - i / 12, "#ffffff90") }
+        }
+    }
+}
+fn hearts() {
+    let stretch = min(1, abs(dist(red, pink) - rope) / 60)
+    draw.line(on_screen(red), on_screen(pink), 4 - 2 * stretch, if stretch > 0.5 then "#ffd166" else "#ff8fb1")
+    draw.ring(on_screen(holder()), 21, 23, "#ffffffa0")
+    let size = 22 + 1.5 * sin(beat * 6)
+    draw.heart(on_screen(red), size, if caught then "gray" else "red")
+    draw.heart(on_screen(pink), size, if caught then "gray" else "pink")
+}
+fn play(dt: real) {
+    let back = key.down("r") and steps > 0
+    if back { turn_back(min(steps, 3)) } else if not caught {
+        controls()
+        let left = stars_left()
+        step(dt)
+        if stars_left() < left { sound.tone(784, 0.15) }
+        if caught { sound.tone(150, 0.3) }
+    }
+    sky()
+    scenery()
+    if not caught and not back { future() }
+    hearts()
+    draw.text("{number}. {stage.name}", vec2(18, 16), 20, "#cbbfe0")
+    draw.text("stars {taken.len - stars_left()} of {taken.len}", vec2(18, 42), 20, "yellow")
+    if back { centered("turning back time", 20, 20, "#8fb8ff") }
+    if caught { centered("Ouch. Hold R to turn back time.", 540, 26, "yellow") }
+    else if number == 1 { centered("SPACE: the other heart holds on.   LEFT and RIGHT: swing.", 556, 20, "#cbbfe0") }
+    if arrived() {
+        sound.tone(1047, 0.4)
+        if number == 3 { done = true } else { start(number + 1) }
+    }
+}
+fn ending() {
+    sky()
+    for i in 0..<28 {
+        let a = i * tau / 28 + beat / 4
+        draw.heart(vec2(450 + 350 * cos(a), 295 + 255 * sin(a)), 10 + 2 * sin(beat * 3 + i), if i % 2 == 0 then "red" else "pink")
+    }
+    let near = 70 * exp(-beat / 2)
+    draw.heart(vec2(450 - near, 215), 90 + 6 * sin(beat * 4), "red")
+    draw.heart(vec2(450 + near, 215), 60 + 6 * sin(beat * 4), "pink")
+    centered(message, 345, 38, "white")
+    centered(signature, 402, 24, "pink")
 }
 
 window.start(W, H, "Two Hearts")
 while window.open() {
-    if level <= 3 { play(window.dt()) } else { ending(window.dt()) }
+    beat += window.dt()
+    if done { ending() } else {
+        play(window.dt())
+        if done { beat = 0 }
+    }
 }

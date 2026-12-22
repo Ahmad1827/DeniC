@@ -289,7 +289,9 @@ static Stmt *if_stmt(void) {
 // These words only mean something special at the start of a statement, so they still work as names.
 static bool word(const char *s) {
     if (t->kind != T_ID || strcmp(t->s, s)) return false;
-    return t[1].kind == T_ID;
+    Token *k = t + 1;
+    if (k->kind == T_ID) return true;
+    return !strcmp(s, "flow") && (k->kind == T_NUM || (k->kind == T_OP && (!strcmp(k->s, "-") || (!strcmp(k->s, "(") && !k->tight))));
 }
 static char *source_from(Token *first) {   // the rest of the line, for messages
     Token *last = t - 1;
@@ -313,7 +315,7 @@ static Stmt *bond(bool wish) {   // after the word `bond` or `wish`
     char *text = source_from(first);
     if (e->kind == E_BIN && e->op == OP_EQ) {
         if (wish && (e->a->kind != E_ID || e->a->primes)) error_at(p, "a wish is about one variable, for example: wish x == target");
-        return bond_part(start, wish ? BOND_WISH : BOND_EQUAL, e->a, e->b, text);
+        return bond_part(start, wish ? BOND_WISH : e->a->kind == E_ID && e->a->primes ? BOND_RATE : BOND_EQUAL, e->a, e->b, text);
     }
     if (wish) error_at(p, "a wish is an equation for one variable, for example: wish x == target");
     Stmt *head = NULL, **end = &head;
@@ -360,6 +362,7 @@ static Stmt *stmt(void) {
     else if (accept("return")) { s->kind = S_RETURN; if (t->kind != T_NL && !is("}")) s->a = expr(); }
     else if (accept("break")) s->kind = S_BREAK;
     else if (accept("continue")) s->kind = S_CONTINUE;
+    else if (word("flow")) { s->kind = S_FLOW; t++; s->a = expr(); }
     else if (word("why")) { s->kind = S_WHY; t++; names(s); }
     else if (accept("rewind")) { s->kind = S_REWIND; names(s); if (accept("by")) s->a = expr(); }
     else if (is("match")) {

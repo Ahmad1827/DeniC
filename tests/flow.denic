@@ -1,0 +1,32 @@
+remember var pos: real = 100
+var vel: real = 0
+bond pos' == vel
+bond vel' == -9.8
+for i in 1..100 { flow 0.01 }
+print(pos, vel, pos.changes)
+why pos
+rewind pos by 50
+print(pos, vel)
+var a: real = 1
+var t: real = 0
+bond a' == a
+bond t' == 1
+flow 1
+print(a, abs(a - e) < 1e-8, t)
+flow -1
+print(round(a * 1000000))
+var p = vec2(1, 0)
+var q = vec2(0, 1)
+var force: vec2
+bond force == p * (-1)
+bond p' == q
+bond q' == force
+flow tau
+print(dist(p, vec2(1, 0)) < 1e-6, force)
+var h: real = 1
+var hv: real = 0
+bond h' == hv
+bond hv' == -10
+bond h >= 0
+flow 1
+print(h)

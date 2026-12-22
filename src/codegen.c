@@ -68,7 +68,7 @@ static int stride(Type *t) { return t->k == K_NUM || t->k == K_VEC2 || t->k == K
 
 // ---------- symbols and function context ----------
 typedef enum { Y_VALUE, Y_MEM, Y_CELL } SymKind;
-typedef struct Sym { SymKind kind; char *name; Type *t; V v; bool constant, remember; int block; struct Sym *next; } Sym;
+typedef struct Sym { SymKind kind; char *name; Type *t; V v; bool constant, remember, flows; int block; struct Sym *next; } Sym;
 typedef struct NameList { const char *name; struct NameList *next; } NameList;
 typedef struct {
     V fn; Type *ret; Sym *scope; int block; bool top, lines; Pos pos;
@@ -1348,36 +1348,52 @@ static V solver(Stmt *s, Sym **v, int n, int k, int method) {
 }
 // Compiles the parts of a bond. v: its variables; out: the arguments shared by dn_bond and dn_type_bond.
 static void compile_bond(Stmt *s, Sym **v, int n, V out[9]) {
-    bool limit = s->op == BOND_LIMIT;
+    bool rate = s->op == BOND_RATE, limit = s->op == BOND_LIMIT;
     int lhs = -1;
     if (s->a->kind == E_ID) for (int i = 0; i < n; i++) if (!strcmp(s->a->s, v[i]->name)) lhs = i;
-    V resid = LLVMConstNull(ptr);
+    V check = LLVMConstNull(ptr), resid = check;
     int kind = 0;
-    // Check function first: it also reports type errors in the equation.
-    V check = bond_fn("holds", i1);
-    LLVMAddAttributeAtIndex(check, 0, LLVMCreateEnumAttribute(C, LLVMGetEnumAttributeKindForName("zeroext", 7), 0));
-    Ctx old = enter(check, &BOOL);
-    bind(v, n, LLVMGetParam(check, 0), -1, NULL);
-    Val a = value(s->a, NULL), b = value(s->b, NULL);
-    bool scalar = is_scalar(a.t) && is_scalar(b.t), exact = a.t->k == K_NUM && b.t->k == K_NUM;
-    if (limit && !scalar) error_at(s->pos, "a limit works between numbers, not %s and %s", a.t->name, b.t->name);
-    V ok = close_to(a, b, s->pos);
-    if (limit) ok = LLVMBuildOr(B, ok, compare(OP_LE, a, b, s->pos), "");
-    LLVMBuildRet(B, ok);
-    leave(old);
-    if (s->op == BOND_EQUAL && scalar) {
-        kind = exact ? 'n' : 'r';
-        resid = LLVMAddFunction(M, "residual", LLVMFunctionType(tvoid, (LT[]){ptr, ptr}, 2, false));
-        old = enter(resid, &NONE);
+    if (rate) {
+        if (s->a->primes > 1) error_at(s->a->pos, "bonds describe how fast a variable changes; for %s'' use two: bond %s' == speed and bond speed' == ...", s->a->s, s->a->s);
+        if (lhs < 0 || v[lhs]->kind != Y_CELL) error_at(s->a->pos, "%s must be a variable declared with var", s->a->s);
+        Type *t = v[lhs]->t;
+        if (t->k != K_REAL && t->k != K_VEC2 && t->k != K_COMPLEX) error_at(s->a->pos, "%s is %s, but only real, vec2 and complex variables can move with time", s->a->s, t->name);
+        if (v[lhs]->flows) error_at(s->a->pos, "%s' already has a bond", s->a->s);
+        v[lhs]->flows = true;
+        kind = t->desc[0];
+        resid = LLVMAddFunction(M, "speed", LLVMFunctionType(tvoid, (LT[]){ptr, ptr}, 2, false));
+        Ctx old = enter(resid, &NONE);
         bind(v, n, LLVMGetParam(resid, 0), -1, NULL);
-        LLVMBuildStore(B, residual(s, exact ? &NUM : &REAL), LLVMGetParam(resid, 1));
+        LLVMBuildStore(B, as(s->b, t), LLVMGetParam(resid, 1));
         LLVMBuildRetVoid(B);
         leave(old);
+    } else {
+        // Check function first: it also reports type errors in the equation.
+        check = bond_fn("holds", i1);
+        LLVMAddAttributeAtIndex(check, 0, LLVMCreateEnumAttribute(C, LLVMGetEnumAttributeKindForName("zeroext", 7), 0));
+        Ctx old = enter(check, &BOOL);
+        bind(v, n, LLVMGetParam(check, 0), -1, NULL);
+        Val a = value(s->a, NULL), b = value(s->b, NULL);
+        bool scalar = is_scalar(a.t) && is_scalar(b.t), exact = a.t->k == K_NUM && b.t->k == K_NUM;
+        if (limit && !scalar) error_at(s->pos, "a limit works between numbers, not %s and %s", a.t->name, b.t->name);
+        V ok = close_to(a, b, s->pos);
+        if (limit) ok = LLVMBuildOr(B, ok, compare(OP_LE, a, b, s->pos), "");
+        LLVMBuildRet(B, ok);
+        leave(old);
+        if (s->op == BOND_EQUAL && scalar) {
+            kind = exact ? 'n' : 'r';
+            resid = LLVMAddFunction(M, "residual", LLVMFunctionType(tvoid, (LT[]){ptr, ptr}, 2, false));
+            old = enter(resid, &NONE);
+            bind(v, n, LLVMGetParam(resid, 0), -1, NULL);
+            LLVMBuildStore(B, residual(s, exact ? &NUM : &REAL), LLVMGetParam(resid, 1));
+            LLVMBuildRetVoid(B);
+            leave(old);
+        }
     }
     V *solve = xalloc(sizeof(V) * (size_t)n);
     for (int i = 0; i < n; i++) {
         solve[i] = NULL;
-        if (v[i]->kind == Y_CELL && (s->op != BOND_WISH || i == lhs)) {
+        if (v[i]->kind == Y_CELL && !rate && (s->op != BOND_WISH || i == lhs)) {
             solve[i] = solver(s, v, n, i, 0);
             if (!solve[i]) solve[i] = solver(s, v, n, i, 1);
         }
@@ -1426,6 +1442,7 @@ static void register_bonds(TypeDef *d, int id) {    // bonds inside a struct: th
     VariantDef *f = &d->v[0];
     if (d->bonds && f->n > 30) error_at(d->pos, "a struct with bonds can have at most 30 fields");
     for (Stmt *s = d->bonds; s; s = s->other) {
+        if (s->op == BOND_RATE) error_at(s->pos, "time only moves whole variables, so this bond belongs outside of the struct");
         NameList *ids = NULL;
         collect_ids(s->a, &ids); collect_ids(s->b, &ids);
         Sym *v[64]; V index[64]; int n = 0;
@@ -1452,7 +1469,18 @@ static void register_bonds(TypeDef *d, int id) {    // bonds inside a struct: th
     }
 }
 
-// ---------- reasons ----------
+// ---------- time and reasons ----------
+static void gen_flow(Stmt *s) {
+    V dt = as(s->a, &REAL);
+    int n = 0;
+    Sym *from[] = {cx.scope, globals};
+    for (int i = 0; i < 2; i++) for (Sym *y = from[i]; y; y = y->next) n += y->flows;
+    if (!n) error_at(s->pos, "nothing here moves with time; first say how something changes, for example: bond x' == speed");
+    V arr = alloca_(LLVMArrayType2(ptr, (unsigned)n));
+    int k = 0;
+    for (int i = 0; i < 2; i++) for (Sym *y = from[i]; y; y = y->next) if (y->flows) LLVMBuildStore(B, y->v, offset(arr, 8L * k++));
+    RT("dn_flow", arr, ci32(n), dt);
+}
 static void gen_why(Stmt *s) {
     for (int i = 0; i < s->n; i++) {
         Sym *y = lookup(s->names[i]);
@@ -1573,6 +1601,7 @@ static void gen_stmt(Stmt *s) {
             break;
         }
         case S_BOND: for (; s; s = s->other) gen_bond(s); break;
+        case S_FLOW: gen_flow(s); break;
         case S_WHY: gen_why(s); break;
         case S_SET: gen_set(s); break;
         case S_IF: {
@@ -1671,7 +1700,7 @@ static void local_names(Stmt *s, NameList **l) {
 static bool changes_local(Expr *e, NameList *l) { while (e->kind == E_INDEX || e->kind == E_FIELD) e = e->a; return e->kind != E_ID || in_list(l, e->s); }
 static bool pure_stmt(Stmt *s, NameList *l) {
     if (!s) return true;
-    if (s->kind == S_BOND || s->kind == S_REWIND || s->kind == S_WHY || s->remember) return impure(s->pos, "uses bonds or memory");
+    if (s->kind == S_BOND || s->kind == S_REWIND || s->kind == S_FLOW || s->kind == S_WHY || s->remember) return impure(s->pos, "uses bonds or memory");
     if (s->kind == S_SET && !changes_local(s->a, l)) return impure(s->pos, "changes a shared variable");
     if (!pure_expr(s->a) || !pure_expr(s->b) || !pure_stmt(s->body, l) || !pure_stmt(s->other, l)) return false;
     for (int i = 0; i < s->nlist; i++) if (!pure_stmt(s->list[i], l)) return false;

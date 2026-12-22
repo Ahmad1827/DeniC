@@ -50,9 +50,9 @@ struct Expr {
 };
 typedef struct TypeRef { Pos pos; char *name; struct TypeRef *elem, *key; } TypeRef;
 typedef enum { S_VAR, S_LET, S_BOND, S_SET, S_IF, S_WHILE, S_FOR, S_REPEAT, S_RETURN, S_BREAK, S_CONTINUE, S_REWIND, S_EXPR, S_BLOCK, S_MATCH,
-    S_WHY } StmtKind;
+    S_FLOW, S_WHY } StmtKind;
 typedef struct Stmt Stmt;
-typedef enum { BOND_EQUAL, BOND_LIMIT, BOND_WISH } BondKind;   // runtime/bond.c uses the same numbers
+typedef enum { BOND_EQUAL, BOND_LIMIT, BOND_WISH, BOND_RATE } BondKind;   // runtime/bond.c uses the same numbers
 struct Stmt {
     StmtKind kind;
     Pos pos;

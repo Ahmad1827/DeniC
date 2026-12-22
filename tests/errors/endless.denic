@@ -1,0 +1,3 @@
+var x: real = 1
+bond x' == x^2
+flow 5

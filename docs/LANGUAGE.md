@@ -154,6 +154,20 @@ These bonds, limits and wishes can only use the struct's own fields. Fields you 
 
 `wish x == target` moves `x` to the target when it can, and as close as limits allow. A wish only changes its own variable and what follows from it. Everything else comes first: bonds, limits, and setting `x` yourself, which lasts until something the wish is connected to changes. Earlier wishes matter more. For a variable without a value, a wish is a default.
 
+## Time
+
+`bond x' == speed` says how fast `x` changes. `flow` moves time forward:
+
+```
+var pos: real = 100
+var vel: real = 0
+bond pos' == vel
+bond vel' == -9.8
+flow 0.5                    // half a second later
+```
+
+`flow` moves every such variable it can see, all at once, and other bonds stay true along the way. It uses a Runge-Kutta method that picks its own step size. `flow -1` goes back by calculation; with `remember`, `rewind` goes back exactly. Variables that move are `real`, `vec2` or `complex`, and need a starting value. For acceleration, use two bonds as above.
+
 ## Why
 
 `why x` prints where the value of `x` comes from:
@@ -189,7 +203,7 @@ divide biggest(a: [num]) -> num {
 }
 ```
 
-`none` handles an empty list and is optional. A case can also be a block: `two l, r => { ... return x }`. Lists of 512 or more items are split across CPU cores, so the cases can't print, read input, use `random`, change shared variables, or use bonds other than those inside structs.
+`none` handles an empty list and is optional. A case can also be a block: `two l, r => { ... return x }`. Lists of 512 or more items are split across CPU cores, so the cases can't print, read input, use `random`, change shared variables, or use `flow` or bonds other than those inside structs.
 
 ## Built-in functions
 

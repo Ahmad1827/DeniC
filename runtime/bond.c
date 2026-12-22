@@ -719,6 +719,90 @@ void dn_struct_set(Slot *s, const char *desc, int field, int64_t keep) {   // th
     pool_used = mark;
 }
 
+// ---------- time: bond x' == speed ----------
+typedef struct { Group g; Cell **c; Bond **rate; State *base; Cause *why; int n, dim; double dt; } Flow;
+static int dim_of(const Cell *c) { return *c->desc == 'r' ? 1 : 2; }
+static void flow_to(Flow *f, const double *y) {   // every moving variable at once, then whatever depends on them
+    size_t mark = pool_used;
+    Slot *v = TEMP(Slot, f->n);
+    for (int i = 0; i < f->n; i++) { v[i].v.x = *y++; if (dim_of(f->c[i]) == 2) v[i].v.y = *y++; }
+    restore(f->g, f->base);
+    move(f->g, &(Change){.c = f->c, .v = v, .why = f->why, .n = f->n, .given = true});
+    pool_used = mark;
+}
+static void flow_read(Flow *f, double *y) { for (int i = 0; i < f->n; i++) { *y++ = f->c[i]->val.v.x; if (dim_of(f->c[i]) == 2) *y++ = f->c[i]->val.v.y; } }
+static void flow_speed(Flow *f, double *d) {
+    for (int i = 0; i < f->n; i++) {
+        Bond *b = f->rate[i];
+        for (int k = 0; k < b->n; k++) if (!b->vars[k]->known) dn_unknown(b->vars[k]->name);
+        Slot o = {0};
+        b->r.resid(b->vars, &o);
+        *d++ = o.v.x; if (dim_of(f->c[i]) == 2) *d++ = o.v.y;
+    }
+}
+static void runge_kutta(Flow *f, const double *y, double h, double *out) {
+    int m = f->dim;
+    double k[4][m], p[m];
+    static const double at[] = {0, 0.5, 0.5, 1};
+    for (int s = 0; s < 4; s++) {
+        for (int i = 0; i < m; i++) p[i] = y[i] + (s ? at[s] * h * k[s - 1][i] : 0);
+        flow_to(f, p);
+        flow_speed(f, k[s]);
+    }
+    for (int i = 0; i < m; i++) out[i] = y[i] + h / 6 * (k[0][i] + 2 * k[1][i] + 2 * k[2][i] + k[3][i]);
+}
+static void flow_group(Flow *f) {
+    State *start = save_states(f->g);    // kept by memory
+    size_t mark = pool_used;
+    f->base = temp_states(f->g);
+    f->dim = 0;
+    for (int i = 0; i < f->n; i++) f->dim += dim_of(f->c[i]);
+    int m = f->dim;
+    double y[m], one[m], half[m], two[m], done = 0, h = f->dt, least = fabs(f->dt) / 65536;
+    tx++;
+    flow_read(f, y);
+    while (fabs(done) < fabs(f->dt)) {     // one step against two half steps tells how exact they are
+        if (fabs(h) > fabs(f->dt - done)) h = f->dt - done;
+        runge_kutta(f, y, h, one);
+        runge_kutta(f, y, h / 2, half);
+        runge_kutta(f, half, h / 2, two);
+        double err = 0;
+        for (int i = 0; i < m; i++) { double e = fabs(one[i] - two[i]) / (1e-9 * fmax(1, fabs(two[i]))); err = isfinite(e) ? fmax(err, e) : INFINITY; }
+        if (err > 1 && fabs(h) > least) { h /= 2; continue; }
+        if (err == INFINITY) dn_fail("time can't flow further: %s grows without end", names_of(f->c, f->n));
+        for (int i = 0; i < m; i++) two[i] += (two[i] - one[i]) / 15;     // cancels the largest part of the error
+        double left = f->dt - done;
+        done = h == left ? f->dt : done + h;
+        flow_to(f, two);
+        for (int i = 0; i < f->g.n; i++) f->base[i] = state_of(f->g.c[i]);
+        flow_read(f, y);
+        if (err < 0.01) h *= 2;
+    }
+    pool_used = mark;
+    remember(f->g, start);
+}
+void dn_flow(Cell **c, int n, double dt) {
+    if (!isfinite(dt)) dn_fail("time can't flow by %g", dt);
+    if (dt == 0) return;
+    bool *done = dn_alloc((size_t)n + 1, false);
+    for (int i = 0; i < n; i++) {
+        if (done[i]) continue;
+        Flow f = {.g = group_of(c[i]), .c = NEW(Cell *, n), .rate = NEW(Bond *, n), .why = NEW(Cause, n), .dt = dt};
+        uint64_t s = stamp;
+        for (int j = i; j < n; j++) {
+            if (c[j]->seen != s) continue;
+            done[j] = true;
+            Bond *r = NULL;
+            for (int k = 0; k < c[j]->nbonds; k++) if (c[j]->bonds[k]->r.kind == RATE && c[j]->bonds[k]->vars[c[j]->bonds[k]->r.lhs] == c[j]) r = c[j]->bonds[k];
+            if (!r) continue;    // its bond hasn't been reached yet
+            if (!c[j]->known) dn_unknown(c[j]->name);
+            f.why[f.n] = (Cause){.how = BY_FLOW, .line = dn_line, .bond = r, .n = 1};
+            f.rate[f.n] = r; f.c[f.n++] = c[j];
+        }
+        if (f.n) flow_group(&f);
+    }
+}
+
 // ---------- why ----------
 static char *shown(const Cell *c, const Slot *v) { return dn_text_of(v, c->desc); }
 static void explain(Cell *c, int depth, uint64_t s) {

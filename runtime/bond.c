@@ -655,6 +655,70 @@ void dn_bond(Cell **vars, int n, void (**solve)(Cell **), bool (*check)(Cell **)
     remember(g, old);
 }
 
+// ---------- bonds inside structs ----------
+// Slot 0 of a bonded struct also tells which fields have no value yet (bit i + 1 of d) and which were given (bit i + 32).
+static bool field_unknown(const Slot *s, int i) { return (s[0].n.d >> (i + 1)) & 1; }
+void dn_field_check(const Slot *s, int i, const char *name) { if (field_unknown(s, i)) dn_unknown(name); }
+void dn_type_bond(int type, const int *fields, int n, void (**solve)(Cell **), bool (*check)(Cell **), void (*resid)(Cell **, Slot *), int kind, int rkind, int lhs, int line, const char *text) {
+    Variant *v = &types[type].v[0];
+    v->rules = realloc(v->rules, sizeof(FieldRule) * (size_t)(v->nrules + 1));
+    Rule *r = malloc(sizeof *r);
+    *r = (Rule){solve, check, resid, kind, (char)rkind, lhs, line, text};
+    v->rules[v->nrules++] = (FieldRule){r, fields, n};
+    if (kind != LIMIT) for (int i = 0; i < n; i++) v->bonded |= 1l << (fields[i] + 1);   // without a value until worked out
+}
+// Fields become cells for the length of one change.
+static Group open_struct(const Slot *s, const Variant *v) {
+    Group g = {.c = TEMP(Cell *, v->n), .n = v->n, .b = TEMP(Bond *, v->nrules), .nb = v->nrules};
+    Cell *c = TEMP(Cell, v->n); Bond *b = TEMP(Bond, v->nrules);
+    for (int i = 0; i < v->n; i++) {
+        g.c[i] = &c[i];
+        cell_setup(&c[i], v->fields[i], v->descs[i]);
+        c[i].val = s[i + 1];
+        c[i].known = !field_unknown(s, i);
+        c[i].given = (s[0].n.d >> (i + 32)) & 1;
+    }
+    for (int i = 0; i < v->nrules; i++) {
+        FieldRule *r = &v->rules[i];
+        g.b[i] = &b[i];
+        b[i].r = *(Rule *)r->rule; b[i].n = r->n; b[i].id = (uint64_t)i;
+        b[i].vars = TEMP(Cell *, r->n);
+        for (int k = 0; k < r->n; k++) b[i].vars[k] = &c[r->fields[k]];
+    }
+    return g;
+}
+static void close_struct(Slot *s, Group g) {
+    int64_t d = 1;
+    for (int i = 0; i < g.n; i++) { s[i + 1] = g.c[i]->val; if (!g.c[i]->known) d |= 1l << (i + 1); if (g.c[i]->given) d |= 1l << (i + 32); }
+    s[0].n.d = d;
+}
+void dn_struct_made(Slot *s, const char *desc, int64_t given) {   // given: bit i for field i
+    Variant *v = &types[atoi(desc + 1)].v[0];
+    s[0].n.d = 1 | (v->bonded & ~(given << 1));
+    size_t mark = pool_used;
+    Group g = open_struct(s, v);
+    Cell **c = TEMP(Cell *, g.n); Slot *x = TEMP(Slot, g.n); Cause *why = TEMP(Cause, g.n);
+    int n = 0;
+    for (int i = 0; i < g.n; i++) if (!field_unknown(s, i)) { c[n] = g.c[i]; x[n++] = s[i + 1]; }
+    tx++;
+    move(g, &(Change){.c = c, .v = x, .why = why, .n = n, .given = true});
+    close_struct(s, g);
+    pool_used = mark;
+}
+void dn_struct_set(Slot *s, const char *desc, int field, int64_t keep) {   // the new value is already in place
+    Variant *v = &types[atoi(desc + 1)].v[0];
+    size_t mark = pool_used;
+    Group g = open_struct(s, v);
+    bool *hold = TEMP(bool, g.n);
+    for (int i = 0; i < g.n; i++) hold[i] = keep >> i & 1;
+    Cause why = {0};
+    Slot x = s[field + 1];
+    tx++;
+    move(g, &(Change){.c = &g.c[field], .v = &x, .why = &why, .n = 1, .given = true, .hold = hold});
+    close_struct(s, g);
+    pool_used = mark;
+}
+
 // ---------- why ----------
 static char *shown(const Cell *c, const Slot *v) { return dn_text_of(v, c->desc); }
 static void explain(Cell *c, int depth, uint64_t s) {

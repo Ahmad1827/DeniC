@@ -133,6 +133,19 @@ print(x, y)                 // 6 4
 
 Linear systems of `num` are solved exactly. Others use Newton's method; `num` answers are then checked exactly, so declare the variables as `real` if the solution isn't a fraction. Variables the bonds don't decide have no value yet.
 
+### Inside structs
+
+```
+struct Circle {
+    r, area: real
+    bond area == pi * r^2
+}
+var c = Circle(r: 2)        // area is worked out
+c.area = 100                // r follows
+```
+
+These bonds, limits and wishes can only use the struct's own fields. Fields you leave out have no value until they can be worked out, and print as `?`. `c.V = 20 keeping R` works for fields too. A struct with bonds can have at most 30 fields.
+
 ### Limits
 
 `bond 0 <= x <= 800` always holds. A change that would break it goes only as far as the limit allows, and this works through other bonds too: with `bond V == I * R` and `bond V <= 10`, setting `I = 100` stops at the `I` where `V` is 10. Limits use `<=` and `>=`, between numbers.
@@ -176,7 +189,7 @@ divide biggest(a: [num]) -> num {
 }
 ```
 
-`none` handles an empty list and is optional. A case can also be a block: `two l, r => { ... return x }`. Lists of 512 or more items are split across CPU cores, so the cases can't print, read input, use `random`, change shared variables, or use bonds.
+`none` handles an empty list and is optional. A case can also be a block: `two l, r => { ... return x }`. Lists of 512 or more items are split across CPU cores, so the cases can't print, read input, use `random`, change shared variables, or use bonds other than those inside structs.
 
 ## Built-in functions
 

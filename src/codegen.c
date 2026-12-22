@@ -410,6 +410,7 @@ static int field_index(Type *t, const char *f, Pos p) {
     for (int i = 0; i < v->n; i++) if (!strcmp(v->fields[i], f)) return i;
     error_at(p, "%s has no field called '%s'", t->name, f);
 }
+static bool bonded_struct(Type *t) { return t->k == K_STRUCT && t->def->bonds; }
 static VariantDef *find_variant(const char *n, Type **t, int *index) {
     for (TypeDef *d = prog->types; d; d = d->next)
         for (int i = 0; i < d->n; i++) if (!strcmp(d->v[i].name, n)) { *t = d->cg; *index = i; return &d->v[i]; }
@@ -431,12 +432,18 @@ static Val construct(VariantDef *d, Type *t, int index, Expr *e) {   // e is the
         Type *ft = resolve(d->types[k], false);
         v[k] = own(as(e->args[i], ft), ft, e->args[i]);
     }
-    if (!named && n != d->n) error_at(e ? e->pos : d->pos, "%s has %d field%s, but got %d value%s", d->name, d->n, d->n == 1 ? "" : "s", n, n == 1 ? "" : "s");
+    bool bonded = bonded_struct(t);     // fields left out are worked out from the bonds
+    if (!named && n != d->n && !(bonded && n < d->n)) error_at(e ? e->pos : d->pos, "%s has %d field%s, but got %d value%s", d->name, d->n, d->n == 1 ? "" : "s", n, n == 1 ? "" : "s");
     V p = RT("dn_struct", ci32(d->n));
     LLVMBuildStore(B, num_const(index, 1), p);
     for (int i = 0; i < d->n; i++) {
         V at_ = offset(p, 16L * (i + 1));
         if (v[i]) LLVMBuildStore(B, v[i], at_); else RT("dn_zero", at_, cstr(resolve(d->types[i], false)->desc));
+    }
+    if (bonded) {
+        long given = 0;
+        for (int i = 0; i < d->n; i++) if (v[i]) given |= 1l << i;
+        RT("dn_struct_made", p, cstr(t->desc), ci(given));
     }
     return (Val){t, p};
 }
@@ -531,6 +538,7 @@ static Val gen_field(Expr *e) {
     if (a.t->k == K_STRUCT) {
         int i = field_index(a.t, f, e->pos);
         Type *t = resolve(a.t->def->v[0].types[i], false);
+        if (bonded_struct(a.t)) RT("dn_field_check", a.v, ci32(i), cstr(f));
         return (Val){t, load(t->ll, offset(a.v, 16L * (i + 1)))};
     }
     if (a.t->k == K_MAP && !strcmp(f, "len")) return (Val){&NUM, int_num(load(i64, a.v))};
@@ -631,7 +639,7 @@ static Val gen(Expr *e, Type *want) {
 }
 
 // ---------- changing variables ----------
-typedef struct { V addr, temp; Type *t; Sym *root; } Place;
+typedef struct { V addr, temp; Type *t; Sym *root; struct { V s; Type *t; int field; } in[16]; int nin; } Place;   // in: structs with bonds on the way
 static Sym *root_of(Expr *e) {
     Expr *r = e;
     while (r->kind == E_INDEX || r->kind == E_FIELD) r = r->a;
@@ -641,14 +649,19 @@ static Sym *root_of(Expr *e) {
     if (s->constant) error_at(r->pos, "%s can't be changed; only variables declared with var can", r->s);
     return s;
 }
-static V address(Expr *e, V root, Sym *s, Type **t) {
+static V address(Expr *e, V root, Sym *s, Type **t, Place *p) {
     if (e->kind == E_ID) { *t = s->t; return root; }
-    V a = address(e->a, root, s, t);
+    V a = address(e->a, root, s, t, p);
     if (e->kind == E_FIELD) {
         if ((*t)->k == K_STRUCT) {
             int i = field_index(*t, e->s, e->pos);
+            V at_ = load(ptr, a);
+            if (bonded_struct(*t)) {
+                if (p->nin == 16) error_at(e->pos, "this is nested too deeply");
+                p->in[p->nin].s = at_; p->in[p->nin].t = *t; p->in[p->nin++].field = i;
+            }
             *t = resolve((*t)->def->v[0].types[i], false);
-            return offset(load(ptr, a), 16L * (i + 1));
+            return offset(at_, 16L * (i + 1));
         }
         if ((*t)->k == K_VEC2 && (!strcmp(e->s, "x") || !strcmp(e->s, "y"))) { *t = &REAL; return offset(a, e->s[0] == 'y' ? 8 : 0); }
         error_at(e->pos, ".%s of %s can't be changed", e->s, (*t)->name);
@@ -668,11 +681,12 @@ static Place open_place(Expr *e, bool overwrite) {
     if (p.root->kind == Y_CELL) {   // work on a copy, then assign it as a whole
         p.temp = alloca_(tnum);
         if (e->kind != E_ID || !overwrite) LLVMBuildStore(B, copy_val(read_sym(p.root), p.root->t), p.temp);
-        p.addr = address(e, p.temp, p.root, &p.t);
-    } else p.addr = address(e, p.root->v, p.root, &p.t);
+        p.addr = address(e, p.temp, p.root, &p.t, &p);
+    } else p.addr = address(e, p.root->v, p.root, &p.t, &p);
     return p;
 }
-static void close_place(Place p, V keep, int nkeep) {
+static void close_place(Place p, V keep, int nkeep, long fields) {   // fields: which fields of the innermost struct stay the same
+    for (int i = p.nin; i-- > 0; fields = 0) RT("dn_struct_set", p.in[i].s, cstr(p.in[i].t->desc), ci32(p.in[i].field), ci(fields));
     if (p.temp) RT("dn_cell_set", p.root->v, p.temp, keep ? keep : LLVMConstNull(ptr), ci32(nkeep));
 }
 
@@ -1198,7 +1212,7 @@ static Val gen_call(Expr *e, Type *want) {
             if (p.t->k != K_LIST) error_at(e->pos, "push needs a list, but this is %s", p.t->name);
             V x = own(coerce(v, p.t->elem, e->args[0]->pos), p.t->elem, e->args[0]);
             LLVMBuildStore(B, x, RT("dn_list_push", load(ptr, p.addr), cstr(p.t->desc + 1)));
-            close_place(p, NULL, 0);
+            close_place(p, NULL, 0, 0);
             return (Val){&NONE, NULL};
         }
         if (!strcmp(m, "pop")) {
@@ -1206,7 +1220,7 @@ static Val gen_call(Expr *e, Type *want) {
             Place p = open_place(obj, false);
             if (p.t->k != K_LIST) error_at(e->pos, "pop needs a list, but this is %s", p.t->name);
             V x = load(p.t->elem->ll, RT("dn_list_pop", load(ptr, p.addr), cstr(p.t->desc + 1)));
-            close_place(p, NULL, 0);
+            close_place(p, NULL, 0, 0);
             return (Val){p.t->elem, x};
         }
         if (!strcmp(m, "remove")) {
@@ -1215,7 +1229,7 @@ static Val gen_call(Expr *e, Type *want) {
             if (p.t->k == K_MAP) RT("dn_map_remove", load(ptr, p.addr), slot_of(as(e->args[0], p.t->key)), cstr(p.t->desc));
             else if (p.t->k == K_LIST) RT("dn_list_remove", load(ptr, p.addr), as_int(e->args[0]), cstr(p.t->desc + 1));
             else error_at(e->pos, "remove needs a list or a map, but this is %s", p.t->name);
-            close_place(p, NULL, 0);
+            close_place(p, NULL, 0, 0);
             return (Val){&NONE, NULL};
         }
         // x.f(a) is another way to write f(x, a)
@@ -1332,7 +1346,7 @@ static V solver(Stmt *s, Sym **v, int n, int k, int method) {
     trying = outer;
     return fn;
 }
-// Compiles the parts of a bond. v: its variables; out: the arguments of dn_bond after the variables.
+// Compiles the parts of a bond. v: its variables; out: the arguments shared by dn_bond and dn_type_bond.
 static void compile_bond(Stmt *s, Sym **v, int n, V out[9]) {
     bool limit = s->op == BOND_LIMIT;
     int lhs = -1;
@@ -1408,6 +1422,36 @@ static void gen_bond(Stmt *s) {
     }
     call_rt("dn_bond", 10, a);
 }
+static void register_bonds(TypeDef *d, int id) {    // bonds inside a struct: their variables are its fields
+    VariantDef *f = &d->v[0];
+    if (d->bonds && f->n > 30) error_at(d->pos, "a struct with bonds can have at most 30 fields");
+    for (Stmt *s = d->bonds; s; s = s->other) {
+        NameList *ids = NULL;
+        collect_ids(s->a, &ids); collect_ids(s->b, &ids);
+        Sym *v[64]; V index[64]; int n = 0;
+        for (NameList *l = ids; l; l = l->next) {
+            int k = 0;
+            while (k < f->n && strcmp(f->fields[k], l->name)) k++;
+            if (k == f->n) {
+                Type *t; int i;
+                if (strcmp(l->name, "pi") && strcmp(l->name, "tau") && strcmp(l->name, "e") && strcmp(l->name, "i") && !find_variant(l->name, &t, &i))
+                    error_at(s->pos, "%s has no field called '%s'; a bond in a struct can only use its own fields", d->name, l->name);
+                continue;
+            }
+            v[n] = xalloc(sizeof(Sym));
+            *v[n] = (Sym){.kind = Y_CELL, .name = f->fields[k], .t = resolve(f->types[k], false)};
+            index[n++] = ci32(k);
+        }
+        if (!n) error_at(s->pos, "this bond doesn't use any field");
+        V a[11] = {ci32(id)};
+        compile_bond(s, v, n, a + 2);
+        a[1] = LLVMAddGlobal(M, LLVMArrayType2(i32, (unsigned)n), "fields");
+        LLVMSetInitializer(a[1], LLVMConstArray2(i32, index, (unsigned)n));
+        LLVMSetLinkage(a[1], LLVMInternalLinkage);
+        call_rt("dn_type_bond", 11, a);
+    }
+}
+
 // ---------- reasons ----------
 static void gen_why(Stmt *s) {
     for (int i = 0; i < s->n; i++) {
@@ -1448,9 +1492,23 @@ static void gen_var(Stmt *s) {
 }
 static void gen_set(Stmt *s) {
     Sym *root = root_of(s->a);
-    if (s->n && root->kind != Y_CELL) error_at(s->pos, "'keeping' only makes sense for variables in a bond");
-    V keep = NULL;
-    if (s->n) {
+    V keep = NULL; long fields = 0;
+    Expr *t_ = s->a;
+    if (s->n && t_->kind != E_ID) {    // c.V = 20 keeping R: names of fields
+        if (t_->kind != E_FIELD) error_at(s->pos, "'keeping' only makes sense for a variable or a field in a bond");
+        Expr *dead = t_->a;
+        BB cur = LLVMGetInsertBlock(B), tmp = block("typeof");     // only its type is needed
+        at(tmp);
+        Type *st = value(dead, NULL).t;
+        LLVMBuildUnreachable(B);
+        at(cur);
+        if (!bonded_struct(st)) error_at(s->pos, "'keeping' only makes sense for a variable or a field in a bond");
+        for (int i = 0; i < s->n; i++) {
+            if (!strcmp(s->names[i], t_->s)) error_at(s->npos[i], "%s is the field being changed, so it can't also stay the same", s->names[i]);
+            fields |= 1l << field_index(st, s->names[i], s->npos[i]);
+        }
+    } else if (s->n) {
+        if (root->kind != Y_CELL) error_at(s->pos, "'keeping' only makes sense for a variable or a field in a bond");
         keep = alloca_(LLVMArrayType2(ptr, (unsigned)s->n));
         for (int i = 0; i < s->n; i++) {
             Sym *k = lookup(s->names[i]);
@@ -1466,7 +1524,7 @@ static void gen_set(Stmt *s) {
     Place p = open_place(s->a, true);
     V x = coerce(v, p.t, s->b->pos);
     LLVMBuildStore(B, s->op ? x : own(x, p.t, s->b), p.addr);
-    close_place(p, keep, s->n);
+    close_place(p, keep, keep ? s->n : 0, fields);
 }
 static void gen_for(Stmt *s) {
     if (s->n > 1) error_at(s->npos[1], "for uses one variable");
@@ -1772,6 +1830,8 @@ static void register_types(void) {   // tell the runtime how values look, before
         RT("dn_type_add", ci32(id), cstr(v->name), LLVMConstNull(ptr), LLVMConstNull(ptr));
         for (int k = 0; k < v->n; k++) RT("dn_type_add", ci32(id), cstr(v->name), cstr(v->fields[k]), cstr(resolve(v->types[k], false)->desc));
     }
+    id = 0;
+    for (TypeDef *d = prog->types; d; d = d->next, id++) register_bonds(d, id);
     LLVMPositionBuilderAtEnd(B, cur);
 }
 

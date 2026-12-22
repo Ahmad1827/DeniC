@@ -1,0 +1,44 @@
+struct Circle {
+    r, area: real
+    bond area == pi * r^2
+}
+var c = Circle(r: 2)
+print(c.area)
+c.area = 100
+print(c.r, c)
+struct Ohm { V, I, R: num, bond V == I * R }
+var o = Ohm(I: 2, R: 5)
+print(o)
+o.V = 20 keeping R
+print(o)
+var e: Ohm
+print(e)
+e.I = 3
+e.V = 12
+print(e.R)
+var l = [Circle(1), Circle(r: 3)]
+l[0].area = pi * 16
+print(l[0].r, l[1].r)
+struct Bar { value: num, bond 0 <= value <= 10 }
+struct Two { bar: Bar, twice: num
+  bond twice >= 0
+}
+var t = Two(Bar(4), -3)
+t.bar.value += 100
+print(t)
+print(Circle(r: 2) == Circle(r: 2), c == l[0])
+struct P { pos: vec2, x: real, bond x == dot(pos, vec2(1, 0)) }
+var ps = [P(vec2(1, 2)), P(vec2(3, 4))]
+ps[1].pos.x += 10
+print(ps)
+var pc = P(pos: vec2(1, 1))
+struct Pos { r: num, bond r >= 0 }
+var zero: Pos
+print(zero.r)
+struct Seg { a, b, len: num
+  bond len == b - a
+  bond len >= 0
+}
+divide total(s: [num]) -> num { one x => Seg(a: 0, b: x).len
+ two l, r => l + r }
+print(total(1..20000))

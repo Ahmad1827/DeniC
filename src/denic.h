@@ -85,7 +85,7 @@ struct Func {
     Func *next;
 };
 typedef struct { Pos pos; char *name; char **fields; TypeRef **types; int n; } VariantDef;
-typedef struct TypeDef { Pos pos; char *name; bool is_enum; VariantDef *v; int n; void *cg; struct TypeDef *next; } TypeDef;
+typedef struct TypeDef { Pos pos; char *name; bool is_enum; VariantDef *v; int n; Stmt *bonds; void *cg; struct TypeDef *next; } TypeDef;
 typedef struct { Func *funcs; TypeDef *types; Stmt *top; } Program;
 Program parse(int file);
 Expr *parse_embedded(const char *text, Pos pos);

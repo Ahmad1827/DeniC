@@ -10,6 +10,8 @@ Statements end at the end of the line (or with `;`). Comments start with `//`. C
 | `real` | fast approximate decimal; use it for games, roots and trigonometry |
 | `complex` | `3 + 4i`; `i` is the imaginary unit unless you use that name yourself |
 | `bool`, `text` | `true`/`false`, and `"text with {values} inside"` (write `\{` for a plain brace) |
+| `color` | `"red"`, `"#ff8800"` or `rgb(255, 136, 0)`; see [Pixel art](#pixel-art) |
+| `art` | a picture made of pixels |
 | `vec2` | a 2D point: `vec2(3, 4)`, with `.x` and `.y` |
 | `[num]`, `[[text]]`, ... | lists. `vec` is short for `[real]` |
 | `{text: num}`, ... | maps; keys are `text` or `num` |
@@ -222,7 +224,96 @@ divide biggest(a: [num]) -> num {
 }
 ```
 
-`none` handles an empty list and is optional. A case can also be a block: `two l, r => { ... return x }`. Lists of 512 or more items are split across CPU cores, so the cases can't print, read input, use `random`, change shared variables, or use `imagine`, `flow`, or bonds other than those inside structs.
+`none` handles an empty list and is optional. A case can also be a block: `two l, r => { ... return x }`. Lists of 512 or more items are split across CPU cores, so the cases can't print, read input, use `random`, change shared variables, or use `imagine`, `flow`, art blocks, or bonds other than those inside structs.
+
+## Pixel art
+
+A picture is written as a drawing. Every pixel is a dot, which is empty, or the name of a color:
+
+```
+var r, d: color
+bond d == r * 0.7                       // the shadow is always a darker red
+r = "#e63946"
+
+art heart 8 by 7 {
+    .rr.
+    rrrr
+    rrrr
+    drrr
+    .drr
+    ..dr
+    ...d
+}
+bond heart[x, y] == heart[7 - x, y]     // draw one half, the other follows
+
+show(heart)                             // in the terminal
+heart.save("heart.png", 16)             // 16 times as large
+```
+
+Without spaces, every letter is a pixel. With spaces, colors can have longer names: `. rose rose .`. Without `8 by 7`, the size is that of the drawing; without `{ }`, the art is empty. `art(16, 16)` and `art(16, 16, "blue")` make art inside an expression.
+
+`heart[x, y]` is the color of a pixel, counted from 0 at the top left, and `heart[x, y] = "white"` paints it. Pixels outside are empty, and painting there does nothing. `heart.width` and `heart.height` give the size. Like lists, art is copied when assigned.
+
+### Colors
+
+A color is one of `white black red pink blue green yellow orange purple gray none`, a code like `#f80`, `#ff8800` or `#ff880080` (the last two digits say how solid it is), or made by a function:
+
+- `rgb(red, green, blue)`, each from 0 to 255, and `hue(degrees)`: 0 is red, 120 green, 240 blue
+- `mix(a, b, 0.3)` is 30% of the way from `a` to `b`; `fade(c, 0.5)` is half as solid
+- `c * 0.7` is darker, `c * 1.2` brighter; `a + b` and `a - b` work on each channel
+- `c.r`, `c.g`, `c.b` and `c.a` are the channels, as `real`
+
+Colors can be bonded like numbers, and bonds with `mix` can be solved for either color.
+
+### Living pictures
+
+**Colors.** An art follows the color variables it was drawn with, if they are in the same block. When `r` changes, so does every pixel that was painted with `r`. Painting with a variable, `heart[0, 0] = r`, keeps this link; painting with `"red"` or a calculated color doesn't.
+
+**Mirrors.** `bond heart[x, y] == heart[7 - x, y]` links pixels of one art. `x` and `y` are names for the place of the pixel. The pixel you paint decides, and at first, painted pixels win over empty ones. Several mirrors work together. A mirror can use variables, so it can move, or be switched off: `heart[if mirrored then 7 - x else x, y]`.
+
+**Other art.** The same works between two pictures, in both directions:
+
+```
+var water = art(8, 7)
+bond water[x, y] == heart[x, 6 - y]                         // a reflection
+var big = art(16, 14)
+bond big[x, y] == heart[floor(x / 2), floor(y / 2)]         // twice as large
+```
+
+Paint `water` and `heart` changes too.
+
+**Equations.** Any other color on the right side is worked out for each pixel. Such an art can't be painted itself:
+
+```
+var t: real = 0
+bond t' == 1
+var moon = art(16, 16)
+bond moon[x, y] == if (x - 4t)^2 + (y - 8)^2 < 20 then "yellow" else none
+```
+
+The art on the left needs a size first, and belongs in the same block as the bond. As with other bonds, only the variables written in the bond are noticed.
+
+### Animation
+
+A list of art is saved as an animation:
+
+```
+var frames: [art] = []
+for i in 1..30 { flow 1/15; frames.push(moon) }
+frames.save("moon.gif", 8, 15)          // 8 times as large, 15 frames per second
+```
+
+With `remember art canvas 16 by 16`, `rewind canvas` takes back a stroke, and `canvas.history.save("drawing.gif", 8)` shows how it was drawn.
+
+### Tools
+
+- `a.flip_x()` left to right, `a.flip_y()` upside down, `a.turn()` a quarter clockwise
+- `a.crop(x, y, width, height)`, `a.paste(b, x, y)` puts `b` on top, `a.pour(x, y, color)` fills an area
+- `a.colors()` lists the colors, `show(a)` prints the picture in the terminal, `print(a)` prints the names
+- `a.save("file.png", scale)`, `frames.save("file.gif", scale, frames_per_second)`; without a scale, one pixel stays one pixel. A GIF has at most 255 colors in a frame, and pixels are either solid or empty
+- `a.code("name")` is the art as DeniC source, ready to be written to a file and loaded with `use`
+
+These give a new art, so write `heart = heart.flip_x()` to change it. See `examples/heart.denic` and the editor in `examples/pixels.denic`.
 
 ## Built-in functions
 
@@ -235,6 +326,7 @@ divide biggest(a: [num]) -> num {
 - **Matrices**: `transpose det inverse identity(n) solve(A, b)`, `m[row, column]`, `.rows`, `.cols`
 - **Lists**: `sum sort merge(sorted, sorted) join(a, b) map(f, list) fill(count, value)`, `slice(from, to) reverse find contains`, `list.push(x)`, `list.pop()`, `list.remove(index)`, `.len`. Indexes start at 0
 - **With functions**: `list.map(x => ...)`, `filter`, `any`, `all`, `sort_by(x => ...)`, `reduce(start, (total, x) => ...)`
+- **Colors and art**: `rgb hue mix fade show`, and `flip_x flip_y turn crop paste pour colors code save` on art; see [Pixel art](#pixel-art)
 - **Text**: `split trim upper lower replace find contains starts ends slice reverse`, `list.join(", ")`, `text[0]`, `.len`. `upper` and `lower` only change A-Z
 - **Files**: `read_file(path)`, `write_file(path, text)`, `append_file(path, text)`, `file_exists(path)`
 - **Conversion**: `num real text`
@@ -252,11 +344,11 @@ while window.open() {            // one round per frame
 
 - `window.dt()` seconds since the last frame, `window.time()`, `window.close()`, `window.screenshot("file.png")`
 - `draw.clear(color)`, `draw.circle(pos, radius, color)`, `draw.ring(pos, inner, outer, color)`, `draw.rect(pos, size, color)`, `draw.line(from, to, width, color)`, `draw.heart(pos, size, color)`, `draw.text(text, pos, size, color)`, `draw.text_width(text, size)`
-- `draw.triangle(a, b, c, color)`, `draw.image(path, pos, scale)`
+- `draw.triangle(a, b, c, color)`, `draw.image(path, pos, scale)`, `draw.art(art, pos, scale)`
 - `sound.tone(frequency, seconds)`, `sound.play("file.wav")`
 - `key.down("left")`, `key.pressed("space")`, `key.released("space")`, `mouse.pos()`, `mouse.down()`, `mouse.pressed()`
 
-Colors are names (`"red"`, `"pink"`, ...) or codes like `"#ff8800"`.
+Colors are names (`"red"`, `"pink"`, ...), codes like `"#ff8800"`, or [color values](#colors).
 
 ## Not there yet
 

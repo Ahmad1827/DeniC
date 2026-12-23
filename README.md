@@ -21,6 +21,7 @@ print(c)      // 0
 - **Imagine**: `imagine { ... }` tries a future, then returns to the present.
 - **Memory**: `remember var x` keeps its past. `rewind x` goes back, along with everything bonded to it.
 - **Divide**: solve two halves and join them. Big lists use several CPU cores.
+- **Living pixel art**: draw half a heart and the other half follows. Change the red, and its shadow changes too.
 - **Exact math**: `1/3 + 1/6` is `1/2`, `2^200` is exact, and `f'(x)` is the real derivative.
 - **Rich types**: structs, enums with `match`, maps, complex numbers, vectors and matrices.
 - **Built-in tools**: lambdas, plotting, polynomial roots, FFT, text, files, modules.
@@ -29,6 +30,36 @@ print(c)      // 0
 ![Two Hearts, a game written in DeniC](docs/two_hearts.png)
 
 *Two Hearts, a game written in DeniC. While one heart holds on, the other flies. The physics are six bonds, the dots are an imagined future, and turning back time is one `rewind`.*
+
+## Pixel art
+
+![A beating heart](docs/heart.gif)
+
+```
+var r, d: color
+bond d == r * 0.7                       // the shadow is always a darker red
+r = "#e63946"
+
+art heart 8 by 7 {
+    .rr.
+    rrrr
+    rrrr
+    drrr
+    .drr
+    ..dr
+    ...d
+}
+bond heart[x, y] == heart[7 - x, y]     // draw one half, the other follows
+heart.save("heart.png", 16)
+```
+
+Pictures are made of bonds too. They can mirror each other, follow their colors, be drawn by equations, move with time, and be saved as PNG or GIF. None of this needs raylib.
+
+![A pixel art editor written in DeniC](docs/pixels.png)
+
+*[A pixel art editor in DeniC](examples/pixels.denic). The mirror, the shades and the water are bonds, and undo is one `rewind`.*
+
+## Plots
 
 ![A plot made by DeniC](docs/plot.png)
 
@@ -45,6 +76,8 @@ build/denic run examples/tour.denic
 build/denic run examples/alive.denic          # living bonds, time, why and imagine
 build/denic run examples/algebra.denic        # a small algebra system written in DeniC
 build/denic run examples/plot.denic           # a function and its derivatives
+build/denic run examples/heart.denic          # a beating heart, as PNG and GIF
+build/denic run examples/pixels.denic         # the pixel art editor
 build/denic run examples/two_hearts.denic     # the game
 build/denic build program.denic -o program    # a standalone executable
 ```
@@ -64,6 +97,7 @@ For colors in Visual Studio Code, see [editor/vscode](editor/vscode/README.md).
 | `runtime/num.c` | exact fractions and big numbers |
 | `runtime/bond.c` | bonds, limits, wishes, time, memory, why and imagine |
 | `runtime/data.c` | structs, maps, complex numbers, text and files |
+| `runtime/art.c`, `runtime/image.c` | colors, pixel art, PNG and GIF files |
 | `runtime/rt.c` | garbage collector, lists, matrices, calculus, threads |
 | `runtime/game.c` | drawing, sound and plots, on raylib |
 

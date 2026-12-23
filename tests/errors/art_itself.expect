@@ -1,0 +1,1 @@
+a can't be worked out from itself, except by a mirror, for example: bond a[x, y] == a[a.width - 1 - x, y]

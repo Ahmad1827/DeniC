@@ -1,0 +1,165 @@
+// A small pixel art editor in which the picture is alive.
+//
+//   mouse        paint                        1 to 9   choose a color (0 erases)
+//   LEFT RIGHT   turn the chosen color: everything painted with it follows, and its shadow and light too
+//   M            mirror on or off             F        fill an area
+//   Z            hold to take changes back    C        clear
+//   S            save picture.png, picture.gif (how you drew it) and picture.denic
+
+let CELL = 32                       // size of a pixel on the screen
+let LEFT = 24
+let TOP = 64
+
+// ---------- the colors ----------
+
+var rose_turn, leaf_turn: num
+var r, d, l: color                  // rose, with a dark and a light one
+var g, f, h: color                  // leaf, with a dark and a light one
+bond r == mix(hue(rose_turn), "#806070", 0.25)
+bond d == mix(r, "#1a1040", 0.45)
+bond l == mix(r, "white", 0.55)
+bond g == mix(hue(leaf_turn), "#607080", 0.35)
+bond f == mix(g, "#1a1040", 0.45)
+bond h == mix(g, "white", 0.55)
+rose_turn = 350
+leaf_turn = 130
+let ink: color = "#1a1426"
+let paper: color = "white"
+
+// ---------- the picture: one half is drawn here, the mirror adds the other ----------
+
+var mirrored = true
+remember art canvas 16 by 16 {
+    ........
+    ..ddd...
+    .drrrd..
+    drllrrd.
+    drlrrrrd
+    drrrrrrr
+    drrrrrrr
+    .drrrrrr
+    ..drrrrr
+    ...drrrr
+    ....drrr
+    .hg..drr
+    .fgg..dr
+    ..fgg..f
+    ...ffg.f
+    .....fgf
+}
+bond canvas[x, y] == canvas[if mirrored then 15 - x else x, y]
+
+// The picture above water: upside down, bluer, and moving with time.
+var time: real = 0
+bond time' == 1
+var scene = art(22, 36)
+bond scene[x, y] ==
+    if y < 18 then canvas[x - 3, y - 2]
+    else mix(canvas[x - 3 + round(sin(0.9y + 3time) * (y - 17) / 8), 33 - y], "#3a5a9a", 0.45 + (y - 18) / 40)
+
+// ---------- painting ----------
+
+var chosen = 2
+fn swatch(n: num) -> color {
+    return match n { 1 => l, 2 => r, 3 => d, 4 => h, 5 => g, 6 => f, 7 => ink, 8 => paper, else => none }
+}
+fn inside(x: num, y: num) -> bool { return 0 <= x < 16 and 0 <= y < 16 }
+fn paint(x: num, y: num) {
+    if canvas[x, y] == swatch(chosen) { return }      // nothing new to remember
+    match chosen {                                    // painting with the variable itself keeps the pixel alive
+        1 => canvas[x, y] = l
+        2 => canvas[x, y] = r
+        3 => canvas[x, y] = d
+        4 => canvas[x, y] = h
+        5 => canvas[x, y] = g
+        6 => canvas[x, y] = f
+        else => canvas[x, y] = swatch(chosen)
+    }
+}
+fn fill_area(x: num, y: num, old: color) {
+    if not inside(x, y) or canvas[x, y] != old or old == swatch(chosen) { return }
+    paint(x, y)
+    fill_area(x + 1, y, old)
+    fill_area(x - 1, y, old)
+    fill_area(x, y + 1, old)
+    fill_area(x, y - 1, old)
+}
+fn line(from_x: num, from_y: num, x: num, y: num) {   // the mouse may skip pixels between two frames
+    let n = max(1, abs(x - from_x), abs(y - from_y))
+    for i in 0..n { paint(round(from_x + (x - from_x) * i / n), round(from_y + (y - from_y) * i / n)) }
+}
+fn turn_color(step: num) {
+    if 1 <= chosen <= 3 { rose_turn = (rose_turn + step) % 360 }
+    if 4 <= chosen <= 6 { leaf_turn = (leaf_turn + step) % 360 }
+}
+fn save_all() {
+    canvas.save("picture.png", 16)
+    canvas.history.save("picture.gif", 16, 12)
+    write_file("picture.denic", canvas.code("picture") + "show(picture)\n")
+}
+
+// ==================== the window ====================
+
+var last_x = -1
+var last_y = -1
+var saved_at: real = -10
+
+fn board(m: vec2) {
+    let corner = vec2(LEFT, TOP)
+    let x = floor((m.x - LEFT) / CELL)
+    let y = floor((m.y - TOP) / CELL)
+    if mouse.down() and inside(x, y) {
+        if inside(last_x, last_y) { line(last_x, last_y, x, y) } else { paint(x, y) }
+        last_x = x
+        last_y = y
+    } else { last_x = -1 }
+    if key.pressed("f") and inside(x, y) { fill_area(x, y, canvas[x, y]) }
+    for j in 0..<16 { for i in 0..<16 {              // a pattern shows where the picture is empty
+        draw.rect(corner + vec2(i, j) * CELL, vec2(CELL, CELL), if (i + j) % 2 == 0 then "#2b2540" else "#262038")
+    } }
+    draw.art(canvas, corner, CELL)
+    if mirrored { draw.line(corner + vec2(8CELL, 0), corner + vec2(8CELL, 16CELL), 2, "#ffffff40") }
+    if inside(x, y) {
+        let c = if swatch(chosen) == none then "#ffffff50" else fade(swatch(chosen), 0.7)
+        draw.rect(corner + vec2(x, y) * CELL, vec2(CELL, CELL), c)
+        if mirrored { draw.rect(corner + vec2(15 - x, y) * CELL, vec2(CELL, CELL), fade(c, 0.5)) }
+    }
+}
+fn palette(m: vec2) {
+    for i in 1..9 {
+        let p = vec2(570 + (i - 1) % 3 * 62, TOP + floor((i - 1) / 3) * 62)
+        if mouse.pressed() and p.x <= m.x < p.x + 54 and p.y <= m.y < p.y + 54 { chosen = i }
+        if chosen == i or (chosen == 0 and i == 9) { draw.rect(p - vec2(4, 4), vec2(62, 62), "white") }
+        draw.rect(p, vec2(54, 54), "#2b2540")
+        draw.rect(p, vec2(54, 54), swatch(i))
+        draw.text(text(i), p + vec2(6, 5), 10, if i == 8 then ink else paper)
+    }
+}
+fn keys() {
+    for i in 0..9 { if key.pressed(text(i)) { chosen = i } }
+    if key.pressed("m") { mirrored = not mirrored }
+    if key.pressed("c") { canvas = art(16, 16) }
+    if key.down("left") { turn_color(-2) }
+    if key.down("right") { turn_color(2) }
+    if key.down("z") { rewind canvas }
+    if key.pressed("s") {
+        save_all()
+        saved_at = time
+    }
+}
+
+window.start(780, 640, "DeniC pixels")
+while window.open() {
+    flow window.dt()
+    keys()
+    draw.clear(ink)
+    board(mouse.pos())
+    palette(mouse.pos())
+    draw.rect(vec2(570, 264), vec2(176, 168), "#20304a")      // the sky, and water from 432 on
+    draw.rect(vec2(570, 432), vec2(176, 144), "#1c3a5e")
+    draw.art(scene, vec2(570, 288), 8)
+    draw.text("DeniC pixels", vec2(LEFT, 20), 30, l)
+    draw.text("mirror {if mirrored then "on" else "off"}, changes: {canvas.changes}", vec2(290, 30), 20, "#b8a8d0")
+    draw.text(if time - saved_at < 3 then "saved picture.png, picture.gif and picture.denic"
+        else "0-9 color   arrows turn it   M mirror   F fill   Z back   C clear   S save", vec2(LEFT, 598), 20, "#b8a8d0")
+}

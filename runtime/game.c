@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "color.h"
 
 typedef struct { double x, y; } Vec2;
 static int started, drawing;
@@ -34,33 +35,27 @@ void dng_window_screenshot(const char *path) {   // shows what was drawn up to t
     Image i = LoadImageFromScreen(); ExportImage(i, path); UnloadImage(i);
     BeginDrawing(); drawing = 1;
 }
-static Color color(const char *s) {
-    static const struct { const char *n; Color c; } t[] = {
-        {"white", {255,255,255,255}}, {"black", {0,0,0,255}}, {"red", {230,57,70,255}}, {"pink", {255,143,177,255}}, {"blue", {69,123,220,255}},
-        {"green", {67,170,110,255}}, {"yellow", {255,209,102,255}}, {"orange", {244,140,66,255}}, {"purple", {140,90,200,255}}, {"gray", {130,130,140,255}}};
-    for (size_t i = 0; i < sizeof t / sizeof *t; i++) if (!strcmp(t[i].n, s)) return t[i].c;
-    size_t n = strlen(s); char *end;
-    if (*s == '#' && (n == 7 || n == 9)) {
-        unsigned long v = strtoul(s + 1, &end, 16);
-        if (!*end) { if (n == 7) v = v << 8 | 255; return (Color){(unsigned char)(v >> 24), (unsigned char)(v >> 16), (unsigned char)(v >> 8), (unsigned char)v}; }
-    }
-    fflush(stdout); fprintf(stderr, "DeniC stopped: I don't know the color \"%s\"; use a name like \"red\" or a code like \"#ff8800\"\n", s); exit(1);
+static Color rgba(unsigned c) { return (Color){(unsigned char)(c >> 24), (unsigned char)(c >> 16), (unsigned char)(c >> 8), (unsigned char)c}; }
+static Color color(const char *name) {   // for plots
+    Color4 c = {0};
+    color_named(name, &c);
+    return (Color){(unsigned char)c.r, (unsigned char)c.g, (unsigned char)c.b, (unsigned char)c.a};
 }
 static Vector2 v2(double x, double y) { return (Vector2){(float)x, (float)y}; }
-void dng_draw_clear(const char *c) { need_window(); ClearBackground(color(c)); }
-void dng_draw_circle(double x, double y, double r, const char *c) { need_window(); DrawCircleV(v2(x, y), (float)r, color(c)); }
-void dng_draw_ring(double x, double y, double in, double out, const char *c) { need_window(); DrawRing(v2(x, y), (float)in, (float)out, 0, 360, 48, color(c)); }
-void dng_draw_rect(double x, double y, double w, double h, const char *c) { need_window(); DrawRectangleV(v2(x, y), v2(w, h), color(c)); }
-void dng_draw_line(double x, double y, double a, double b, double w, const char *c) { need_window(); DrawLineEx(v2(x, y), v2(a, b), (float)w, color(c)); }
-void dng_draw_heart(double x, double y, double size, const char *c) {   // two circles and a turned square
+void dng_draw_clear(unsigned c) { need_window(); ClearBackground(rgba(c)); }
+void dng_draw_circle(double x, double y, double r, unsigned c) { need_window(); DrawCircleV(v2(x, y), (float)r, rgba(c)); }
+void dng_draw_ring(double x, double y, double in, double out, unsigned c) { need_window(); DrawRing(v2(x, y), (float)in, (float)out, 0, 360, 48, rgba(c)); }
+void dng_draw_rect(double x, double y, double w, double h, unsigned c) { need_window(); DrawRectangleV(v2(x, y), v2(w, h), rgba(c)); }
+void dng_draw_line(double x, double y, double a, double b, double w, unsigned c) { need_window(); DrawLineEx(v2(x, y), v2(a, b), (float)w, rgba(c)); }
+void dng_draw_heart(double x, double y, double size, unsigned c) {   // two circles and a turned square
     need_window();
-    Color k = color(c);
+    Color k = rgba(c);
     float a = (float)(size * 0.5), d = a * 0.70711f;
     DrawRectanglePro((Rectangle){(float)x, (float)y, a * 2, a * 2}, v2(a, a), 45, k);
     DrawCircleV(v2(x - d, y - d), a, k);
     DrawCircleV(v2(x + d, y - d), a, k);
 }
-void dng_draw_text(const char *s, double x, double y, double size, const char *c) { need_window(); DrawText(s, (int)x, (int)y, (int)size, color(c)); }
+void dng_draw_text(const char *s, double x, double y, double size, unsigned c) { need_window(); DrawText(s, (int)x, (int)y, (int)size, rgba(c)); }
 double dng_draw_text_width(const char *s, double size) { need_window(); return MeasureText(s, (int)size); }
 static int key(const char *s) {
     static const struct { const char *n; int k; } t[] = {{"left", KEY_LEFT}, {"right", KEY_RIGHT}, {"up", KEY_UP}, {"down", KEY_DOWN}, {"space", KEY_SPACE},
@@ -75,10 +70,10 @@ Vec2 dng_mouse_pos(void) { Vector2 p = GetMousePosition(); return (Vec2){p.x, p.
 int dng_mouse_down(void) { return IsMouseButtonDown(MOUSE_BUTTON_LEFT); }
 int dng_mouse_pressed(void) { return IsMouseButtonPressed(MOUSE_BUTTON_LEFT); }
 int dng_key_released(const char *k) { return IsKeyReleased(key(k)); }
-void dng_draw_triangle(double ax, double ay, double bx, double by, double cx, double cy, const char *c) {
+void dng_draw_triangle(double ax, double ay, double bx, double by, double cx, double cy, unsigned c) {
     need_window();
     if ((bx - ax) * (cy - ay) - (by - ay) * (cx - ax) > 0) { double t = bx; bx = cx; cx = t; t = by; by = cy; cy = t; }   // raylib wants one direction
-    DrawTriangle(v2(ax, ay), v2(bx, by), v2(cx, cy), color(c));
+    DrawTriangle(v2(ax, ay), v2(bx, by), v2(cx, cy), rgba(c));
 }
 void dng_draw_image(const char *path, double x, double y, double scale) {   // each file is loaded once
     static struct { char *path; Texture2D t; } cache[256]; static int n;
@@ -92,6 +87,17 @@ void dng_draw_image(const char *path, double x, double y, double scale) {   // e
         cache[n].path = strdup(path); cache[n++].t = t;
     }
     DrawTextureEx(cache[i].t, v2(x, y), 0, (float)scale, WHITE);
+}
+typedef struct { int64_t w, h; struct { uint32_t rgba, ink; } px[]; } Art;   // as in runtime/art.c
+void dng_draw_art(const Art *a, double x, double y, double scale) {   // sharp squares, without gaps at any scale
+    need_window();
+    for (int64_t j = 0; j < a->h; j++) for (int64_t i = 0, k; i < a->w; i = k) {
+        uint32_t c = a->px[j * a->w + i].rgba;
+        for (k = i + 1; k < a->w && a->px[j * a->w + k].rgba == c; k++) ;
+        if (!(c & 255)) continue;
+        float l = floorf((float)(x + (double)i * scale)), r = floorf((float)(x + (double)k * scale)), t = floorf((float)(y + (double)j * scale)), b = floorf((float)(y + (double)(j + 1) * scale));
+        DrawRectangleRec((Rectangle){l, t, r - l, b - t}, rgba(c));
+    }
 }
 static int audio(void) {
     static int state;

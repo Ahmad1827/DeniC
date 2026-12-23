@@ -16,4 +16,5 @@ $diff" ;;
     exit 1
 fi
 n=$(ls *.denic errors/*.denic | wc -l)
-if ls *.denic errors/*.denic | xargs -P 3 -n 1 ./run.sh one; then echo "all $n tests passed"; else exit 1; fi
+if ls *.denic errors/*.denic | xargs -P 3 -n 1 ./run.sh one && { ! command -v python3 >/dev/null || python3 images.py; }
+then echo "all $n tests passed"; else exit 1; fi

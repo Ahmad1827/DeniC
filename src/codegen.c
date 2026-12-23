@@ -1,5 +1,6 @@
 // DeniC code generator: type checks the program and emits LLVM IR.
 #include "denic.h"
+#include "../runtime/color.h"
 #include <llvm-c/Analysis.h>
 #include <llvm-c/Core.h>
 #include <llvm-c/IRReader.h>
@@ -17,12 +18,12 @@ typedef LLVMTypeRef LT;
 typedef LLVMBasicBlockRef BB;
 
 // ---------- types ----------
-typedef enum { K_NONE, K_NUM, K_REAL, K_BOOL, K_TEXT, K_VEC2, K_MAT, K_LIST, K_EMPTY, K_CINT, K_CFLOAT, K_COMPLEX, K_STRUCT, K_MAP } Kind;
+typedef enum { K_NONE, K_NUM, K_REAL, K_BOOL, K_TEXT, K_VEC2, K_MAT, K_LIST, K_EMPTY, K_CINT, K_CFLOAT, K_COMPLEX, K_STRUCT, K_MAP, K_COLOR, K_ART } Kind;
 typedef struct Type { Kind k; struct Type *elem, *key, *next; char *name, *desc; LT ll; TypeDef *def; } Type;
 static Type NONE = {.k = K_NONE, .name = "nothing"}, NUM = {.k = K_NUM, .name = "num", .desc = "n"}, REAL = {.k = K_REAL, .name = "real", .desc = "r"},
     BOOL = {.k = K_BOOL, .name = "bool", .desc = "b"}, TEXT = {.k = K_TEXT, .name = "text", .desc = "t"}, VEC2 = {.k = K_VEC2, .name = "vec2", .desc = "v"},
     MAT = {.k = K_MAT, .name = "mat", .desc = "m"}, EMPTY = {.k = K_EMPTY, .name = "an empty list", .desc = "[n"},
-    COMPLEX = {.k = K_COMPLEX, .name = "complex", .desc = "c"}, CINT = {.k = K_CINT, .name = "int"}, CFLOAT = {.k = K_CFLOAT, .name = "float"};
+    COMPLEX = {.k = K_COMPLEX, .name = "complex", .desc = "c"}, COLOR = {.k = K_COLOR, .name = "color", .desc = "k"}, ART = {.k = K_ART, .name = "art", .desc = "a"}, CINT = {.k = K_CINT, .name = "int"}, CFLOAT = {.k = K_CFLOAT, .name = "float"};
 static Type *lists, *maps;
 static Program *prog;
 typedef struct { Type *t; V v; } Val;
@@ -45,7 +46,7 @@ static Type *map_of(Type *k, Type *v) {
     *m = (Type){.k = K_MAP, .key = k, .elem = v, .next = maps, .ll = ptr, .name = fmt_str("{%s: %s}", k->name, v->name), .desc = fmt_str("{%s%s", k->desc, v->desc)};
     return maps = m;
 }
-static bool is_ref(Type *t) { return t->k == K_LIST || t->k == K_MAP || t->k == K_STRUCT; }
+static bool is_ref(Type *t) { return t->k == K_LIST || t->k == K_MAP || t->k == K_STRUCT || t->k == K_ART; }
 static Type *resolve(TypeRef *r, bool ext) {
     if (!r) return &NONE;
     if (r->key) {
@@ -54,17 +55,17 @@ static Type *resolve(TypeRef *r, bool ext) {
         return map_of(k, resolve(r->elem, false));
     }
     if (r->elem) return list_of(resolve(r->elem, false));
-    Type *all[] = {&NUM, &REAL, &BOOL, &TEXT, &VEC2, &MAT, &COMPLEX};
+    Type *all[] = {&NUM, &REAL, &BOOL, &TEXT, &VEC2, &MAT, &COMPLEX, &COLOR, &ART};
     for (TypeDef *d = prog->types; d; d = d->next) if (!strcmp(d->name, r->name)) return d->cg;
-    for (int i = 0; i < 7; i++) if (!strcmp(all[i]->name, r->name)) return all[i];
+    for (int i = 0; i < 9; i++) if (!strcmp(all[i]->name, r->name)) return all[i];
     if (ext && !strcmp(r->name, "int")) return &CINT;
     if (ext && !strcmp(r->name, "float")) return &CFLOAT;
     if (!strcmp(r->name, "vec")) return list_of(&REAL);
     if (!strcmp(r->name, "int") || !strcmp(r->name, "float"))
         error_at(r->pos, "DeniC has 'num' (exact) and 'real' (fast, approximate) instead of '%s'", r->name);
-    error_at(r->pos, "I don't know the type '%s'; the types are num, real, complex, bool, text, vec2, vec, mat, lists like [num], maps like {text: num}, and your own structs and enums", r->name);
+    error_at(r->pos, "I don't know the type '%s'; the types are num, real, complex, bool, text, color, art, vec2, vec, mat, lists like [num], maps like {text: num}, and your own structs and enums", r->name);
 }
-static int stride(Type *t) { return t->k == K_NUM || t->k == K_VEC2 || t->k == K_COMPLEX ? 16 : 8; }
+static int stride(Type *t) { return t->k == K_NUM || t->k == K_VEC2 || t->k == K_COMPLEX || t->k == K_COLOR ? 16 : 8; }
 
 // ---------- symbols and function context ----------
 typedef enum { Y_VALUE, Y_MEM, Y_CELL } SymKind;
@@ -167,7 +168,7 @@ static V zero(Type *t) {
         case K_MAP: case K_STRUCT: return LLVMConstNull(ptr);   // set up by storage() or dn_zero_ref
         case K_NUM: return num_const(0, 1);
         case K_TEXT: return cstr("");
-        case K_LIST: case K_MAT: {   // a fresh empty list / 0x0 matrix
+        case K_LIST: case K_MAT: case K_ART: {   // a fresh empty list / 0x0 matrix or art
             V g = LLVMAddGlobal(M, tlist, "empty");
             LLVMSetInitializer(g, LLVMConstNull(tlist));
             return g;
@@ -194,13 +195,22 @@ static V storage(Type *t, bool cell, const char *name) {
 // ---------- conversions ----------
 static bool is_scalar(Type *t) { return t->k == K_NUM || t->k == K_REAL; }
 static bool can_coerce(Type *a, Type *b) {
-    if (b->k == K_COMPLEX && is_scalar(a)) return true;
+    if ((b->k == K_COMPLEX && is_scalar(a)) || (b->k == K_COLOR && a->k == K_TEXT)) return true;
     if (a->k == K_LIST && b->k == K_LIST && b->elem->k == K_COMPLEX && is_scalar(a->elem)) return true;
     return a == b || (a->k == K_NUM && b->k == K_REAL) || (a->k == K_EMPTY && b->k == K_LIST) ||
         (a->k == K_LIST && b->k == K_LIST && a->elem->k == K_NUM && b->elem->k == K_REAL);
 }
+static V color_const(Color4 c) { int64_t h[2]; memcpy(h, &c, sizeof h); return num_const(h[0], h[1]); }
+static V text_color(V text, Pos p) {   // "red" or "#ff8800"
+    V s = LLVMIsAGlobalVariable(text) ? LLVMGetInitializer(text) : NULL;
+    size_t n; Color4 c;
+    if (!s || !LLVMIsConstantString(s)) return RT("dn_color", text);
+    if (!color_named(LLVMGetAsString(s, &n), &c)) error_at(p, "I don't know the color \"%s\"; use a name like \"red\" or a code like \"#ff8800\"", LLVMGetAsString(s, &n));
+    return color_const(c);
+}
 static V coerce(Val a, Type *t, Pos p) {
     if (a.t == t) return a.v;
+    if (t->k == K_COLOR && a.t->k == K_TEXT) return text_color(a.v, p);
     if (t->k == K_COMPLEX && is_scalar(a.t)) return pair(tvec2, coerce(a, &REAL, p), cr(0));
     if (t->k == K_LIST && t->elem->k == K_COMPLEX && a.t->k == K_LIST && is_scalar(a.t->elem)) return RT("dn_list_complex", coerce(a, list_of(&REAL), p));
     if (a.t->k == K_NUM && t->k == K_REAL) {
@@ -274,7 +284,17 @@ static V fop(int op, V a, V b) {
 }
 static Val arith(int op, Val a, Val b, Pos p) {
     Kind x = a.t->k, y = b.t->k;
-    if (x == K_TEXT || y == K_TEXT) {
+    if ((x == K_COLOR || y == K_COLOR) && (x == K_TEXT || y == K_TEXT) && op == OP_ADD)
+        error_at(p, "to add colors, write c + rgb(20, 20, 20); to put a color in a text, write \"{c}\"");
+    if (x == K_COLOR || y == K_COLOR) {
+        if ((op == OP_ADD || op == OP_SUB) && can_coerce(a.t, &COLOR) && can_coerce(b.t, &COLOR))
+            return (Val){&COLOR, RT("dn_color_add", coerce(a, &COLOR, p), coerce(b, &COLOR, p), cr(op == OP_ADD ? 1 : -1))};
+        if (x == K_COLOR && is_scalar(b.t) && (op == OP_MUL || op == OP_DIV)) {
+            V k = coerce(b, &REAL, p);
+            return (Val){&COLOR, RT("dn_color_scale", a.v, op == OP_MUL ? k : LLVMBuildFDiv(B, cr(1), k, ""))};
+        }
+        if (y == K_COLOR && is_scalar(a.t) && op == OP_MUL) return (Val){&COLOR, RT("dn_color_scale", b.v, coerce(a, &REAL, p))};
+    } else if (x == K_TEXT || y == K_TEXT) {
         if (op == OP_ADD) return (Val){&TEXT, RT("dn_concat", to_text(a), to_text(b))};
     } else if ((x == K_COMPLEX || y == K_COMPLEX) && can_coerce(a.t, &COMPLEX) && can_coerce(b.t, &COMPLEX) && op != OP_MOD) {
         return (Val){&COMPLEX, RT("dn_c_op", coerce(a, &COMPLEX, p), coerce(b, &COMPLEX, p), ci32(op))};
@@ -321,7 +341,9 @@ static V compare(int op, Val a, Val b, Pos p) {
     if (eq) {
         V r = NULL;
         if (a.t->k == K_BOOL && b.t->k == K_BOOL) return LLVMBuildICmp(B, ip[i], a.v, b.v, "");
-        if (a.t->k == b.t->k && a.t == b.t && (a.t->k == K_STRUCT || a.t->k == K_MAP)) r = RT("dn_eq", a.v, b.v, cstr(a.t->desc));
+        if ((a.t->k == K_COLOR && can_coerce(b.t, &COLOR)) || (b.t->k == K_COLOR && can_coerce(a.t, &COLOR))) r = RT("dn_color_eq", coerce(a, &COLOR, p), coerce(b, &COLOR, p));
+        else
+        if (a.t->k == b.t->k && a.t == b.t && (a.t->k == K_STRUCT || a.t->k == K_MAP || a.t->k == K_ART)) r = RT("dn_eq", a.v, b.v, cstr(a.t->desc));
         else if ((a.t->k == K_COMPLEX && can_coerce(b.t, &COMPLEX)) || (b.t->k == K_COMPLEX && can_coerce(a.t, &COMPLEX))) {
             V x = coerce(a, &COMPLEX, p), y = coerce(b, &COMPLEX, p);
             r = LLVMBuildAnd(B, LLVMBuildFCmp(B, LLVMRealOEQ, part(x, 0), part(y, 0), ""), LLVMBuildFCmp(B, LLVMRealOEQ, part(x, 1), part(y, 1), ""), "");
@@ -339,6 +361,7 @@ static V compare(int op, Val a, Val b, Pos p) {
 static V close_to(Val a, Val b, Pos p) {
     if (is_scalar(a.t) && is_scalar(b.t) && (a.t->k == K_REAL || b.t->k == K_REAL)) return RT("dn_close", coerce(a, &REAL, p), coerce(b, &REAL, p));
     if ((a.t->k == K_VEC2 && b.t->k == K_VEC2) || (a.t->k == K_COMPLEX && b.t->k == K_COMPLEX)) return LLVMBuildAnd(B, RT("dn_close", part(a.v, 0), part(b.v, 0)), RT("dn_close", part(a.v, 1), part(b.v, 1)), "");
+    if ((a.t->k == K_COLOR && can_coerce(b.t, &COLOR)) || (b.t->k == K_COLOR && can_coerce(a.t, &COLOR))) return RT("dn_color_close", coerce(a, &COLOR, p), coerce(b, &COLOR, p));
     return compare(OP_EQ, a, b, p);
 }
 
@@ -373,7 +396,8 @@ static Val gen_if(Expr *e, Type *want) {
     at(yes); Val a = value(e->b, want); yes = LLVMGetInsertBlock(B);
     at(no); Val b = value(e->c, want); no = LLVMGetInsertBlock(B);
     Type *t = can_coerce(a.t, b.t) ? b.t : a.t;
-    if (!can_coerce(a.t, b.t) && !can_coerce(b.t, a.t)) error_at(e->pos, "both sides of this if must have the same type, but they are %s and %s", a.t->name, b.t->name);
+    if (want && want->k == K_COLOR && t->k == K_TEXT) t = want;      // the names are checked now, not when they are used
+    if (!can_coerce(a.t, t) || !can_coerce(b.t, t)) error_at(e->pos, "both sides of this if must have the same type, but they are %s and %s", a.t->name, b.t->name);
     at(yes); V va = coerce(a, t, e->pos); yes = LLVMGetInsertBlock(B); LLVMBuildBr(B, end);
     at(no); V vb = coerce(b, t, e->pos); no = LLVMGetInsertBlock(B); LLVMBuildBr(B, end);
     at(end);
@@ -545,6 +569,8 @@ static Val gen_field(Expr *e) {
     if (a.t->k == K_MAP && !strcmp(f, "len")) return (Val){&NUM, int_num(load(i64, a.v))};
     if (a.t->k == K_VEC2 && !strcmp(f, "x")) return (Val){&REAL, part(a.v, 0)};
     if (a.t->k == K_VEC2 && !strcmp(f, "y")) return (Val){&REAL, part(a.v, 1)};
+    if (a.t->k == K_ART && (!strcmp(f, "width") || !strcmp(f, "height"))) return (Val){&NUM, int_num(load(i64, offset(a.v, *f == 'h' ? 8 : 0)))};
+    if (a.t->k == K_COLOR && strlen(f) == 1 && strchr("rgba", *f)) return (Val){&REAL, RT("dn_color_part", a.v, ci32(strchr("rgba", *f) - "rgba"))};
     if ((a.t->k == K_LIST || a.t->k == K_EMPTY) && !strcmp(f, "len")) return (Val){&NUM, int_num(load(i64, a.v))};
     if (a.t->k == K_TEXT && !strcmp(f, "len")) return (Val){&NUM, int_num(RT("dn_text_len", a.v))};
     if (a.t->k == K_MAT && !strcmp(f, "rows")) return (Val){&NUM, int_num(load(i64, a.v))};
@@ -565,6 +591,7 @@ static Val gen(Expr *e, Type *want) {
             if (!strcmp(e->s, "pi")) return (Val){&REAL, cr(M_PI)};
             if (!strcmp(e->s, "tau")) return (Val){&REAL, cr(2 * M_PI)};
             if (!strcmp(e->s, "e")) return (Val){&REAL, cr(M_E)};
+            if (!strcmp(e->s, "none")) return (Val){&COLOR, num_const(0, 0)};
             if (find_func(e->s)) error_at(e->pos, "%s is a function: call it with %s(...)", e->s, e->s);
             error_at(e->pos, "I don't know '%s'; declare it with var or let", e->s);
         }
@@ -627,6 +654,11 @@ static Val gen(Expr *e, Type *want) {
                 if (!e->c) error_at(e->pos, "a matrix needs two indexes: m[row, column]");
                 V r = as_int(e->b), c = as_int(e->c);
                 return (Val){&REAL, RT("dn_mat_at", a.v, r, c)};
+            }
+            if (a.t->k == K_ART) {
+                if (!e->c) error_at(e->pos, "a pixel needs two numbers: art[x, y]");
+                V px = as_int(e->b), py = as_int(e->c);
+                return (Val){&COLOR, RT("dn_art_at", a.v, px, py)};
             }
             if (a.t->k == K_MAP && !e->c) return (Val){a.t->elem, load(a.t->elem->ll, RT("dn_map_at", a.v, slot_of(as(e->b, a.t->key)), cstr(a.t->desc)))};
             if (a.t->k == K_TEXT && !e->c) { V k = as_int(e->b); return (Val){&TEXT, RT("dn_text_slice", a.v, k, LLVMBuildAdd(B, k, ci(1), ""))}; }
@@ -840,6 +872,11 @@ static Val map_list(Expr *fe, Val l, Pos pos) {
     loop_end(lp);
     return (Val){list_of(r.t), out};
 }
+// Painting with a variable that the art is bonded to keeps the link to it.
+static V ink_for(Expr *art, Expr *color) {
+    Sym *a = art->kind == E_ID ? lookup(art->s) : NULL, *c = color->kind == E_ID ? lookup(color->s) : NULL;
+    return a && c && a->kind == Y_CELL && c->kind == Y_CELL ? RT("dn_ink", a->v, c->v) : ci32(0);
+}
 // The larger built-ins: lists, maps, text, complex numbers, files, plots.
 static bool gen_builtin2(Expr *e, Type *want, Val *out) {
     const char *f = e->a->s;
@@ -945,6 +982,32 @@ static bool gen_builtin2(Expr *e, Type *want, Val *out) {
         if (IS("im")) OUT(&REAL, part(z, 1));
         if (IS("arg")) OUT(&REAL, libm("atan2", 2, (V[]){part(z, 1), part(z, 0)}));
         OUT(&COMPLEX, pair(tvec2, part(z, 0), LLVMBuildFNeg(B, part(z, 1), "")));
+    }
+    if (IS("rgb")) { need(e, 3, "rgb(red, green, blue), each from 0 to 255"); V a = as(x[0], &REAL), b = as(x[1], &REAL), c = as(x[2], &REAL); OUT(&COLOR, RT("dn_color_rgb", a, b, c)); }
+    if (IS("hue")) { need(e, 1, "hue(degrees): 0 is red, 120 green, 240 blue"); OUT(&COLOR, RT("dn_color_hue", as(x[0], &REAL))); }
+    if (IS("fade")) { need(e, 2, "fade(color, 0.5)"); V a = as(x[0], &COLOR), b = as(x[1], &REAL); OUT(&COLOR, RT("dn_color_fade", a, b)); }
+    if (IS("mix")) { need(e, 3, "mix(color, color, 0.5)"); V a = as(x[0], &COLOR), b = as(x[1], &COLOR), c = as(x[2], &REAL); OUT(&COLOR, RT("dn_color_mix", a, b, c)); }
+    if (IS("art")) {
+        if (e->n != 3) need(e, 2, "art(width, height), or art(width, height, color)");
+        V w = as_int(x[0]), h = as_int(x[1]);
+        OUT(&ART, RT("dn_art", w, h, e->n == 3 ? as(x[2], &COLOR) : num_const(0, 0)));
+    }
+    if (IS("flip_x") || IS("flip_y")) { need(e, 1, fmt_str("art.%s()", f)); OUT(&ART, RT("dn_art_flip", as(x[0], &ART), cb(IS("flip_y")))); }
+    if (IS("turn")) { need(e, 1, "art.turn()"); OUT(&ART, RT("dn_art_turn", as(x[0], &ART))); }
+    if (IS("crop")) { need(e, 5, "art.crop(x, y, width, height)"); V a = as(x[0], &ART), n[4]; for (int i = 0; i < 4; i++) n[i] = as_int(x[i + 1]); OUT(&ART, RT("dn_art_crop", a, n[0], n[1], n[2], n[3])); }
+    if (IS("paste")) { need(e, 4, "art.paste(other, x, y)"); V a = as(x[0], &ART), b = as(x[1], &ART), px = as_int(x[2]), py = as_int(x[3]); OUT(&ART, RT("dn_art_paste", a, b, px, py)); }
+    if (IS("pour")) { need(e, 4, "art.pour(x, y, color)"); V a = as(x[0], &ART), px = as_int(x[1]), py = as_int(x[2]); OUT(&ART, RT("dn_art_pour", a, px, py, as(x[3], &COLOR), ink_for(x[0], x[3]))); }
+    if (IS("colors")) { need(e, 1, "art.colors()"); OUT(list_of(&COLOR), RT("dn_art_colors", as(x[0], &ART))); }
+    if (IS("code")) { need(e, 2, "art.code(\"name\")"); V a = as(x[0], &ART); OUT(&TEXT, RT("dn_art_code", a, as(x[1], &TEXT))); }
+    if (IS("show")) { need(e, 1, "show(art)"); RT("dn_show", as(x[0], &ART)); OUT(&NONE, NULL); }
+    if (IS("save")) {
+        if (e->n < 2 || e->n > 4) need(e, 2, "art.save(\"heart.png\", scale), or frames.save(\"heart.gif\", scale, frames_per_second)");
+        Val a = value(x[0], NULL);
+        bool many = a.t == list_of(&ART);
+        if (!many) coerce(a, &ART, x[0]->pos);
+        V path = as(x[1], &TEXT), scale = e->n > 2 ? as_int(x[2]) : ci(1), fps = e->n > 3 ? as(x[3], &REAL) : cr(10);
+        RT("dn_art_save", many ? load(ptr, offset(a.v, 16)) : slot_of(a.v), many ? load(i64, a.v) : ci(1), path, scale, fps);
+        OUT(&NONE, NULL);
     }
     if (IS("fft") || IS("ifft")) { need(e, 1, fmt_str("%s(list)", f)); OUT(list_of(&COMPLEX), RT("dn_fft", as(x[0], list_of(&COMPLEX)), cb(IS("ifft")))); }
     if (IS("roots")) { need(e, 1, "roots([1, 0, -4]) for x^2 - 4"); OUT(list_of(&COMPLEX), RT("dn_roots", as(x[0], list_of(&REAL)))); }
@@ -1166,10 +1229,10 @@ static Val gen_builtin(Expr *e, Type *want) {
     error_at(e->pos, "I don't know a function called '%s'", f);
 }
 
-// Game functions live in runtime/game.c. Signature letters: v vec2, r real, t text, n whole number; result b, r, v or - for nothing.
+// Game functions live in runtime/game.c. Signature letters: v vec2, r real, t text, k color, a art, n whole number; result b, r, v or - for nothing.
 static const struct { const char *name, *sig; } game_fns[] = {
     {"window.start", "-nnt"}, {"window.open", "b"}, {"window.dt", "r"}, {"window.time", "r"}, {"window.close", "-"}, {"window.screenshot", "-t"},
-    {"draw.clear", "-t"}, {"draw.circle", "-vrt"}, {"draw.triangle", "-vvvt"}, {"draw.image", "-tvr"}, {"sound.tone", "-rr"}, {"sound.play", "-t"}, {"key.released", "bt"}, {"draw.ring", "-vrrt"}, {"draw.rect", "-vvt"}, {"draw.line", "-vvrt"}, {"draw.heart", "-vrt"}, {"draw.text", "-tvrt"}, {"draw.text_width", "rtr"},
+    {"draw.clear", "-k"}, {"draw.circle", "-vrk"}, {"draw.triangle", "-vvvk"}, {"draw.image", "-tvr"}, {"draw.art", "-avr"}, {"sound.tone", "-rr"}, {"sound.play", "-t"}, {"key.released", "bt"}, {"draw.ring", "-vrrk"}, {"draw.rect", "-vvk"}, {"draw.line", "-vvrk"}, {"draw.heart", "-vrk"}, {"draw.text", "-tvrk"}, {"draw.text_width", "rtr"},
     {"key.down", "bt"}, {"key.pressed", "bt"}, {"mouse.pos", "v"}, {"mouse.down", "b"}, {"mouse.pressed", "b"},
 };
 static bool is_game(const char *s) { return !strcmp(s, "window") || !strcmp(s, "draw") || !strcmp(s, "key") || !strcmp(s, "mouse") || !strcmp(s, "sound"); }
@@ -1184,6 +1247,8 @@ static Val gen_game(Expr *e) {
             case 'v': { V a = as(e->args[j], &VEC2); v[k++] = part(a, 0); v[k++] = part(a, 1); break; }
             case 'r': v[k++] = as(e->args[j], &REAL); break;
             case 't': v[k++] = as(e->args[j], &TEXT); break;
+            case 'a': v[k++] = as(e->args[j], &ART); break;
+            case 'k': v[k++] = RT("dn_color_rgba", as(e->args[j], &COLOR)); break;
             default:  v[k++] = as_int(e->args[j]); break;
         }
         for (unsigned j = 0; j < k; j++) t[j] = LLVMTypeOf(v[j]);
@@ -1269,6 +1334,7 @@ static void collect_ids(Expr *e, NameList **l) {
 static void find_bonded(Stmt *s, NameList **l) {
     if (!s) return;
     if (s->kind == S_BOND) { collect_ids(s->a, l); collect_ids(s->b, l); }
+    if (s->kind == S_ART) for (int i = -1; i < s->art->n; i++) { Expr id = {.kind = E_ID, .s = i < 0 ? s->names[0] : s->art->names[i]}; collect_ids(&id, l); }
     if (s->kind == S_WHY) for (int i = 0; i < s->n; i++) { Expr id = {.kind = E_ID, .s = s->names[i]}; collect_ids(&id, l); }
     find_bonded(s->body, l); find_bonded(s->other, l);
     for (int i = 0; i < s->nlist; i++) find_bonded(s->list[i], l);
@@ -1340,6 +1406,16 @@ static V solver(Stmt *s, Sym **v, int n, int k, int method) {
             r[i] = residual(s, &NUM);
         }
         out = RT("dn_num_div", RT("dn_num_sub", num_const(0, 1), r[0]), RT("dn_num_sub", r[1], r[0]));
+    } else if (t->k == K_COLOR) {   // exact, if every channel is linear in this variable
+        V sides = alloca_(LLVMArrayType2(tnum, 4));
+        for (int i = 0; i < 2; i++) {
+            float x = i ? 255 : 0;
+            cx.scope = NULL;
+            bind(v, n, vars, k, color_const((Color4){x, x, x, 255}));
+            LLVMBuildStore(B, as(s->a, &COLOR), offset(sides, 32L * i));
+            LLVMBuildStore(B, as(s->b, &COLOR), offset(sides, 32L * i + 16));
+        }
+        out = RT("dn_color_solve", sides);
     } else error_at(s->pos, "no method");
     LLVMBuildStore(B, out, load(ptr, offset(vars, 8L * k)));
     LLVMBuildRetVoid(B);
@@ -1410,24 +1486,24 @@ static void compile_bond(Stmt *s, Sym **v, int n, V out[9]) {
     V all[] = {ci32(n), table, check, resid, ci32(s->op), ci32(kind), ci32(lhs), ci32(s->pos.line), cstr(s->text)};
     memcpy(out, all, sizeof all);
 }
-static void gen_bond(Stmt *s) {
-    NameList *ids = NULL;
-    collect_ids(s->a, &ids); collect_ids(s->b, &ids);
-    Sym *v[64]; int n = 0, free = 0;
+static bool here(Sym *y) { return y->block == cx.block && (cx.top || cx.block != 0); }
+static int bond_syms(Stmt *s, NameList *ids, Sym **v, int n, int *free) {   // adds to the n already in v
     for (NameList *l = ids; l; l = l->next) {
         Sym *y = lookup(l->name);
-        if (!y) continue;    // pi, e, or an error reported below
+        bool have = false;
+        for (int i = 0; i < n; i++) have |= v[i] == y;
+        if (!y || have) continue;    // pi, e, or an error reported elsewhere
         if (n == 64) error_at(s->pos, "this bond has too many variables");
         if (y->kind == Y_CELL) {
-            if (y->block != cx.block || (!cx.top && cx.block == 0)) error_at(s->pos, "%s was created in a different block; a bond belongs right next to its variables", y->name);
-            free++;
+            if (!here(y)) error_at(s->pos, "%s was created in a different block; a bond belongs right next to its variables", y->name);
+            ++*free;
         } else if (!y->constant) error_at(s->pos, "%s can't be used in this bond", y->name);
         v[n++] = y;
     }
-    V a[10];
-    compile_bond(s, v, n, a + 1);
-    if (!free) error_at(s->pos, "a bond needs at least one variable declared with var");
-    V arr = a[0] = alloca_(LLVMArrayType2(ptr, (unsigned)n));
+    return n;
+}
+static V bond_cells(Sym **v, int n) {
+    V arr = alloca_(LLVMArrayType2(ptr, (unsigned)n));
     for (int i = 0; i < n; i++) {
         V cell = v[i]->v;
         if (v[i]->kind != Y_CELL) {
@@ -1437,6 +1513,62 @@ static void gen_bond(Stmt *s) {
         }
         LLVMBuildStore(B, cell, offset(arr, 8L * i));
     }
+    return arr;
+}
+// Bonds about pictures: heart[x, y] == ... holds for every pixel. x and y are names for its place.
+static bool is_pixels(Expr *e) {
+    if (e->kind != E_INDEX || !e->c || e->a->kind != E_ID || e->b->kind != E_ID || e->c->kind != E_ID) return false;
+    Sym *y = lookup(e->a->s);
+    return y && y->t->k == K_ART;
+}
+static bool only_size(Expr *e, const char *art) {    // does e use this art for nothing but its width and height?
+    if (!e) return true;
+    if (e->kind == E_ID) return strcmp(e->s, art) != 0;
+    if (e->kind == E_FIELD && e->a->kind == E_ID && (!strcmp(e->s, "width") || !strcmp(e->s, "height"))) return true;
+    if (!(e->kind == E_CALL && e->a->kind == E_ID) && !only_size(e->a, art)) return false;
+    if (!only_size(e->b, art) || !only_size(e->c, art)) return false;
+    for (int i = 0; i < e->n; i++) if (!only_size(e->args[i], art)) return false;
+    return true;
+}
+enum { INKS = 1, PLACES, PIXELS, MIRROR };     // runtime/bond.c uses the same numbers
+static void gen_pixel_bond(Stmt *s) {
+    Expr *l = s->a, *r = s->b;
+    const char *x = l->b->s, *y = l->c->s;
+    if (!strcmp(x, y)) error_at(l->c->pos, "the two directions need different names, for example: %s[x, y]", l->a->s);
+    Sym *art = lookup(l->a->s), *from = r->kind == E_INDEX && r->c && r->a->kind == E_ID && strcmp(r->a->s, x) && strcmp(r->a->s, y) ? lookup(r->a->s) : NULL;
+    if (art->kind != Y_CELL) error_at(l->a->pos, "%s must be a variable declared with var or art", art->name);
+    if (!here(art)) error_at(s->pos, "%s was created in a different block; a bond belongs right next to its variables", art->name);
+    bool places = from && from->t->k == K_ART && from->kind == Y_CELL, mirror = places && from == art;
+    if (!only_size(mirror ? r->b : r, art->name) || (mirror && !only_size(r->c, art->name)))
+        error_at(r->pos, "%s can't be worked out from itself, except by a mirror, for example: bond %s[%s, %s] == %s[%s.width - 1 - %s, %s]", art->name, art->name, x, y, art->name, art->name, x, y);
+    NameList *ids = NULL, *used = NULL;
+    if (mirror) { collect_ids(r->b, &ids); collect_ids(r->c, &ids); } else collect_ids(r, &ids);
+    for (; ids; ids = ids->next) if (strcmp(ids->name, x) && strcmp(ids->name, y)) { NameList *k = xalloc(sizeof *k); *k = (NameList){ids->name, used}; used = k; }
+    Sym *v[64] = {art, from};
+    int free = 0, n = bond_syms(s, used, v, places && !mirror ? 2 : 1, &free);
+    if (places && !here(from)) error_at(s->pos, "%s was created in a different block; a bond belongs right next to its variables", from->name);
+    V fn = LLVMAddFunction(M, "pixel", LLVMFunctionType(tvoid, (LT[]){ptr, i64, i64, ptr}, 4, false));
+    Ctx old = enter(fn, &NONE);
+    bind(v, n, LLVMGetParam(fn, 0), -1, NULL);
+    cx.block = next_block++;
+    declare((char *)x, &NUM, Y_VALUE, int_num(LLVMGetParam(fn, 1)), true, l->b->pos);
+    declare((char *)y, &NUM, Y_VALUE, int_num(LLVMGetParam(fn, 2)), true, l->c->pos);
+    V out = LLVMGetParam(fn, 3);
+    if (places) { V px = as_int(r->b), py = as_int(r->c); LLVMBuildStore(B, px, out); LLVMBuildStore(B, py, offset(out, 8)); }
+    else LLVMBuildStore(B, as(r, &COLOR), out);
+    LLVMBuildRetVoid(B);
+    leave(old);
+    RT("dn_picture", bond_cells(v, n), ci32(n), ci32(mirror ? MIRROR : places ? PLACES : PIXELS), fn, ci32(s->pos.line), cstr(s->text));
+}
+static void gen_bond(Stmt *s) {
+    if (s->op == BOND_EQUAL && is_pixels(s->a)) { gen_pixel_bond(s); return; }
+    NameList *ids = NULL;
+    collect_ids(s->a, &ids); collect_ids(s->b, &ids);
+    Sym *v[64]; int free = 0, n = bond_syms(s, ids, v, 0, &free);
+    V a[10];
+    compile_bond(s, v, n, a + 1);
+    if (!free) error_at(s->pos, "a bond needs at least one variable declared with var");
+    a[0] = bond_cells(v, n);
     call_rt("dn_bond", 10, a);
 }
 static void register_bonds(TypeDef *d, int id) {    // bonds inside a struct: their variables are its fields
@@ -1565,6 +1697,17 @@ static void gen_block(Stmt *b) {
     for (int i = 0; i < b->nlist; i++) gen_stmt(b->list[i]);
     cx.block = old; cx.scope = scope;
 }
+static Sym *new_var(Stmt *s, int i, Type *t, V init) {    // init: the value, which it may keep; or NULL
+    bool cell = s->remember || in_list(cx.bonded, s->names[i]);
+    V mem = storage(t, cell, s->names[i]);
+    Sym *y = declare(s->names[i], t, cell ? Y_CELL : Y_MEM, mem, false, s->npos[i]);
+    y->remember = s->remember;
+    if (cell) {
+        RT("dn_cell_init", mem, cstr(y->name), cb(s->remember), ci(s->limit), cstr(t->desc));
+        if (init) RT("dn_cell_set", mem, slot_of(init), LLVMConstNull(ptr), ci32(0));
+    } else LLVMBuildStore(B, init ? init : is_ref(t) ? RT("dn_zero_ref", cstr(t->desc)) : zero(t), mem);
+    return y;
+}
 static void gen_var(Stmt *s) {
     Type *t = s->type ? resolve(s->type, false) : NULL;
     Val v = {0};
@@ -1574,20 +1717,57 @@ static void gen_var(Stmt *s) {
         if (t->k == K_EMPTY) error_at(s->a->pos, "I can't tell what goes in this empty list; write for example: var %s: [num] = []", s->names[0]);
         v = (Val){t, coerce(v, t, s->a->pos)};
     }
-    for (int i = 0; i < s->n; i++) {
-        bool cell = s->remember || in_list(cx.bonded, s->names[i]);
-        V init = s->a ? (i ? copy_val(v.v, t) : own(v.v, t, s->a)) : NULL;
-        V mem = storage(t, cell, s->names[i]);
-        Sym *y = declare(s->names[i], t, cell ? Y_CELL : Y_MEM, mem, false, s->npos[i]);
-        y->remember = s->remember;
-        if (cell) {
-            RT("dn_cell_init", mem, cstr(y->name), cb(s->remember), ci(s->limit), cstr(t->desc));
-            if (init) { V tmp = alloca_(tnum); LLVMBuildStore(B, init, tmp); RT("dn_cell_set", mem, tmp, LLVMConstNull(ptr), ci32(0)); }
-        } else LLVMBuildStore(B, init ? init : is_ref(t) ? RT("dn_zero_ref", cstr(t->desc)) : zero(t), mem);
+    for (int i = 0; i < s->n; i++) new_var(s, i, t, s->a ? (i ? copy_val(v.v, t) : own(v.v, t, s->a)) : NULL);
+}
+static V table_of(LT t, V *items, int n) {    // a constant array
+    V g = LLVMAddGlobal(M, LLVMArrayType2(t, (unsigned)n), "table");
+    LLVMSetInitializer(g, LLVMConstArray2(t, items, (unsigned)n));
+    LLVMSetLinkage(g, LLVMInternalLinkage);
+    return g;
+}
+static bool is_color(const char *n) { Sym *y = lookup(n); return y && (y->t->k == K_COLOR || y->t->k == K_TEXT); }
+static void gen_art(Stmt *s) {    // art heart 8 by 7 { rows of pixels }
+    Drawing *d = read_drawing(s->text, s->pos, is_color);
+    LT i16 = LLVMInt16TypeInContext(C);
+    Sym **v = xalloc(sizeof(Sym *) * (size_t)(d->n + 1));      // the art, and the colors it follows
+    int nv = 1;
+    V *names = xalloc(sizeof(V) * (size_t)(d->n + 1)), *dots = xalloc(sizeof(V) * (size_t)(d->w * d->h + 1)), colors = alloca_(LLVMArrayType2(tnum, (unsigned)d->n + 1));
+    for (int i = 0; i < d->n; i++) {
+        const char *n = d->names[i];
+        Sym *y = lookup(n);
+        Color4 c;
+        V c_;
+        if (y && y->t->k != K_COLOR && y->t->k != K_TEXT) error_at(d->npos[i], "%s is %s, not a color", n, y->t->name);
+        if (y && y->kind == Y_CELL && here(y)) {     // the art follows it, so it may get its value later
+            v[nv++] = y;
+            c_ = LLVMBuildSelect(B, LLVMBuildICmp(B, LLVMIntEQ, load(i8, offset(y->v, 16)), LLVMConstInt(i8, 0, false), ""), num_const(0, 0),
+                y->t->k == K_COLOR ? load(tnum, y->v) : num_const(0, 0), "");
+        } else if (y) c_ = coerce((Val){y->t, read_sym(y)}, &COLOR, d->npos[i]);
+        else if (color_named(n, &c)) c_ = color_const(c);      // red, blue, ...
+        else error_at(d->npos[i], "I don't know the color '%s'; create it first, for example: var %s: color = \"red\"", n, n);
+        LLVMBuildStore(B, c_, offset(colors, 16L * i));
+        names[i] = cstr(n);
     }
+    for (int i = 0; i < d->w * d->h; i++) dots[i] = LLVMConstInt(i16, d->dots[i], false);
+    V w = s->a ? as_int(s->a) : ci(-1), h = s->b ? as_int(s->b) : ci(-1);
+    if (s->a && d->w && LLVMIsConstant(w) && LLVMIsConstant(h) && (d->w > LLVMConstIntGetSExtValue(w) || d->h > LLVMConstIntGetSExtValue(h)))
+        error_at(s->pos, "this drawing is %d by %d pixels, which doesn't fit in %ld by %ld", d->w, d->h, (long)LLVMConstIntGetSExtValue(w), (long)LLVMConstIntGetSExtValue(h));
+    v[0] = new_var(s, 0, &ART, RT("dn_art_make", w, h, table_of(i16, dots, d->w * d->h), ci(d->w | (long)d->h << 32), colors, table_of(ptr, names, d->n)));
+    if (nv > 1) RT("dn_picture", bond_cells(v, nv), ci32(nv), ci32(INKS), LLVMConstNull(ptr), ci32(s->pos.line), cstr(fmt_str("%s and its colors", s->names[0])));
+}
+static void gen_paint(Stmt *s) {  // heart[x, y] = color
+    if (s->n) error_at(s->pos, "'keeping' only makes sense for a variable or a field in a bond");
+    Expr *e = s->a;
+    Val v = s->op ? arith(s->op, value(e, NULL), value(s->b, NULL), e->pos) : value(s->b, &COLOR);
+    Place p = open_place(e->a, false);
+    if (p.t->k != K_ART) error_at(e->pos, "items of %s can't be changed", p.t->name);
+    V c = coerce(v, &COLOR, s->b->pos), x = as_int(e->b), y = as_int(e->c);
+    RT("dn_art_put", load(ptr, p.addr), x, y, c, s->op ? ci32(0) : ink_for(e->a, s->b));
+    close_place(p, NULL, 0, 0);
 }
 static void gen_set(Stmt *s) {
     Sym *root = root_of(s->a);
+    if (s->a->kind == E_INDEX && s->a->c) { gen_paint(s); return; }
     V keep = NULL; long fields = 0;
     Expr *t_ = s->a;
     if (s->n && t_->kind != E_ID) {    // c.V = 20 keeping R: names of fields
@@ -1659,6 +1839,7 @@ static void gen_stmt(Stmt *s) {
     set_line(s->pos);
     switch (s->kind) {
         case S_VAR: gen_var(s); break;
+        case S_ART: gen_art(s); break;
         case S_LET: {
             Type *t = s->type ? resolve(s->type, false) : NULL;
             Val v = value(s->a, t);
@@ -1748,7 +1929,7 @@ static Pos bad_pos; static const char *bad_why;
 static bool pure_func(Func *f);
 static NameList *pure_locals;
 static bool changes_local(Expr *e, NameList *l);
-static const char *impure_fns[] = {"print", "input", "random", "read_file", "write_file", "append_file", "plot", NULL};
+static const char *impure_fns[] = {"print", "input", "random", "read_file", "write_file", "append_file", "plot", "show", "save", NULL};
 static bool impure(Pos p, const char *why) { bad_pos = p; bad_why = why; return false; }
 static bool pure_expr(Expr *e) {
     if (!e) return true;
@@ -1771,7 +1952,7 @@ static bool pure_expr(Expr *e) {
 }
 static void local_names(Stmt *s, NameList **l) {
     if (!s) return;
-    if (s->kind == S_VAR) for (int i = 0; i < s->n; i++) { NameList *n = xalloc(sizeof *n); n->name = s->names[i]; n->next = *l; *l = n; }
+    if (s->kind == S_VAR || s->kind == S_ART) for (int i = 0; i < s->n; i++) { NameList *n = xalloc(sizeof *n); n->name = s->names[i]; n->next = *l; *l = n; }
     local_names(s->body, l); local_names(s->other, l);
     for (int i = 0; i < s->nlist; i++) local_names(s->list[i], l);
 }
@@ -1779,6 +1960,7 @@ static bool changes_local(Expr *e, NameList *l) { while (e->kind == E_INDEX || e
 static bool pure_stmt(Stmt *s, NameList *l) {
     if (!s) return true;
     if (s->kind == S_BOND || s->kind == S_REWIND || s->kind == S_FLOW || s->kind == S_WHY || s->kind == S_IMAGINE || s->remember) return impure(s->pos, "uses bonds or memory");
+    if (s->kind == S_ART) return impure(s->pos, "draws living art; use art(width, height) here");
     if (s->kind == S_SET && !changes_local(s->a, l)) return impure(s->pos, "changes a shared variable");
     if (!pure_expr(s->a) || !pure_expr(s->b) || !pure_stmt(s->body, l) || !pure_stmt(s->other, l)) return false;
     for (int i = 0; i < s->nlist; i++) if (!pure_stmt(s->list[i], l)) return false;
@@ -1910,7 +2092,7 @@ static void check_default(TypeDef *d, TypeDef *start, int depth) {   // a defaul
     for (int i = 0; i < d->v[0].n; i++) { Type *t = resolve(d->v[0].types[i], false); if (t->k == K_STRUCT) check_default(t->def, start, depth + 1); }
 }
 static void setup_defs(void) {
-    static const char *taken[] = {"num", "real", "complex", "bool", "text", "vec2", "vec", "mat", NULL};
+    static const char *taken[] = {"num", "real", "complex", "bool", "text", "vec2", "vec", "mat", "color", "art", NULL};
     int id = 0;
     for (TypeDef *d = prog->types; d; d = d->next) {
         for (int i = 0; taken[i]; i++) if (!strcmp(d->name, taken[i])) error_at(d->pos, "%s is already a DeniC type", d->name);
@@ -1951,7 +2133,7 @@ static void setup_types(void) {
     tlist = LLVMStructTypeInContext(C, (LT[]){i64, i64, ptr}, 3, false);
     tcell = LLVMArrayType2(i64, 32);
     NONE.ll = tvoid; NUM.ll = tnum; REAL.ll = f64; BOOL.ll = i1; TEXT.ll = ptr; VEC2.ll = tvec2; MAT.ll = ptr; EMPTY.ll = ptr;
-    COMPLEX.ll = tvec2; CINT.ll = i32; CFLOAT.ll = LLVMFloatTypeInContext(C);
+    COMPLEX.ll = tvec2; COLOR.ll = tnum; ART.ll = ptr; CINT.ll = i32; CFLOAT.ll = LLVMFloatTypeInContext(C);
 }
 static void check_llvm(LLVMBool bad, char *msg, const char *what) { if (bad) { fprintf(stderr, "denic: %s: %s\n", what, msg); exit(1); } }
 

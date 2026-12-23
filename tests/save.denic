@@ -1,0 +1,36 @@
+// Art can be saved as a picture, and a list of art as an animation. images.py looks inside the files.
+fn codes(a: art) -> text {
+    let rows = (0..<a.height).map(y => (0..<a.width).map(x => text(a[x, y])).join(" "))
+    return rows.join("\n")
+}
+let r = "red"
+let l: color = "#ff8fb180"
+art heart {
+    .rr.rr.
+    rrlrrrr
+    .rrrrr.
+    ..rrr..
+    ...r...
+}
+heart.save("../build/test_heart.png")
+write_file("../build/test_heart.txt", codes(heart))
+heart.save("../build/test_heart_big.png", 12)
+write_file("../build/test_heart_big.txt", codes(heart))
+
+var noise = art(41, 29)      // nothing repeats, so nothing can be shortened
+for y in 0..<29 { for x in 0..<41 { noise[x, y] = rgb(x * 6, y * 8, (x * y * 37) % 256) } }
+noise.save("../build/test_noise.png", 2)
+write_file("../build/test_noise.txt", codes(noise))
+
+var many = art(90, 60)       // enough different runs to fill the dictionary of a GIF
+for y in 0..<60 { for x in 0..<90 { many[x, y] = rgb((x * x * 13 + y * y * 7 + x * y) % 251, 0, 0) } }
+many.save("../build/test_many.gif", 3)
+write_file("../build/test_many.txt", codes(many))
+
+var frames: [art] = []
+var red: color = "red"
+art beat { . red .; red red red; . red . }
+for i in 0..<5 { red = mix("red", "black", i / 5); frames.push(beat) }
+frames.save("../build/test_beat.gif", 5, 12)
+write_file("../build/test_beat.txt", frames.map(f => codes(f)).join("\n\n"))
+print(file_exists("../build/test_beat.gif"), frames.len)

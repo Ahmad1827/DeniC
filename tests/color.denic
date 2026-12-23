@@ -1,0 +1,50 @@
+// Colors are values: mix them, change them, bond them.
+var r, d: color
+bond d == r * 0.7            // the shadow is always a darker red
+r = "#e63946"
+print(r, d)
+d = "#112233"                // and the red follows the shadow
+print(r, d)
+
+var a: color = "red"
+var b, middle: color
+bond middle == mix(a, b, 0.5)
+b = "blue"
+print(middle)
+middle = "#808080" keeping a // solved for b, although it is inside mix
+print(b, mix(a, b, 0.5) == middle)
+
+r = "#ffffff"
+d = r                        // brighter than white is remembered, and shown as white
+print(r, d, d * 0.7 / 0.7 == d)
+
+let teal = rgb(0, 128, 128)
+print(teal, teal + rgb(20, 20, 20), teal - rgb(0, 28, 0), 2teal)
+print(teal.r, teal.g, teal.b, teal.a)
+print(hue(0), hue(60), hue(120), hue(240), hue(-120), hue(30))
+print(fade(teal, 0.5), fade(teal, 0), none, none == "none", teal == "#008080", "#f80" == teal)
+
+fn shade(c: color, steps: num) -> [color] {
+    var all: [color] = []
+    for i in 0..<steps { all.push(mix(c, "black", i / steps)) }
+    return all
+}
+print(shade("yellow", 4))
+let named = {"heart": color_of("red"), "sky": color_of("blue")}
+color_of(name) = if name == "red" then teal else mix(teal, "white", 0.5)
+print(named, "a {teal} text")
+
+struct Shades {
+    base, dark: color
+    bond dark == base * 0.5
+}
+var s = Shades(base: "#804020")
+s.dark = "#102030"
+print(s)
+remember var ink: color = "pink"
+ink = "green"
+rewind ink
+print(ink, [teal, "red"], if r == teal then "red" else teal)
+let wanted = "#12" + "3456"
+ink = wanted
+print(ink)

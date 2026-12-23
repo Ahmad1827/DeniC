@@ -1,0 +1,45 @@
+// A heart in pixels. Run it with: build/denic run examples/heart.denic
+// It appears in the terminal, and heart.png and heart.gif are saved in this folder.
+
+// 1. Colors are bonded: shadow and light follow the red.
+var r, d, l: color
+bond d == mix(r, "#200030", 0.35)
+bond l == mix(r, "white", 0.6)
+r = "#e63946"
+
+// 2. Draw one half. The other half follows.
+art heart 16 by 14 {
+    . . d d d d . .
+    . d r r r r d .
+    d r r l l r r d
+    d r l l r r r r
+    d r l r r r r r
+    d r r r r r r r
+    d r r r r r r r
+    . d r r r r r r
+    . . d r r r r r
+    . . . d r r r r
+    . . . . d r r r
+    . . . . . d r r
+    . . . . . . d r
+    . . . . . . . d
+}
+bond heart[x, y] == heart[15 - x, y]
+show(heart)
+heart.save("heart.png", 16)
+
+// 3. Time makes it beat: every frame is worked out from the heart and the size of now.
+var t: real = 0
+bond t' == 1
+var size: real
+bond size == 1 + 0.12 * max(0, sin(tau * t)) + 0.05 * max(0, sin(2tau * t))
+var frame = art(20, 20)
+bond frame[x, y] == heart[round((x - 9.5) / size + 7.5), round((y - 9.5) / size + 6.5)]
+
+var frames: [art] = []
+repeat {
+    frames.push(frame)
+    flow 1/20
+} until frames.len == 20
+frames.save("heart.gif", 12, 20)
+print("saved heart.png and heart.gif")

@@ -1,0 +1,11 @@
+fn half(x: num) -> num {
+    var c: color = "red"
+    art a 2 by 1 { c . }
+    c = "blue"
+    return if a[0, 0] == "blue" then x else 0
+}
+divide f(l: [num]) -> num {
+    one x => half(x)
+    two l, r => l + r
+}
+print(f(1..5000))

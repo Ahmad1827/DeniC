@@ -1,0 +1,78 @@
+. r r . r r .
+r r r r r r r
+d r r r r r d
+. d r r r d .
+. . d r d . .
+. . . d . . . none
+#e63946 #a12831 #a12831
+#457bdc #30569a #30569a
+#43aa6e #43aa6e #ffffff #ffffff
+heart = art of 7 by 6 pixels, from heart and its colors (line 4)
+  r = #43aa6e, set on line 20
+  d = #2f774d, from d == r * 0.7 (line 3)
+#43aa6e #e63946
+r       r       r       .       r       r       r
+r       #ffffff r       r       r       #ffffff r
+#ffd166 #ffd166 r       r       r       #ffd166 #ffd166
+.       d       r       r       r       d       .
+.       .       d       r       d       .       .
+.       .       .       d       .       .       .
+#ff8fb1 #ff8fb1 #ff8fb1 #ff8fb1 #ff8fb1 #ff8fb1 #ff8fb1
+.       #ff8fb1 #ff8fb1 #ff8fb1 #ff8fb1 #ff8fb1 .
+. . k k
+. k k .
+k k . .
+k       k       .       #e63946
+.       k       k       .
+.       .       k       k
+k       k       k       k       .       .       #e63946 #e63946 .
+k       k       k       k       .       .       #e63946 #e63946 .
+.       .       k       k       k       k       .       .       .
+.       .       k       k       k       k       .       .       .
+#457bdc #457bdc .       .       k       k       k       k       .
+#457bdc #457bdc .       .       k       k       k       k       .
+#457bdc #457bdc
+none
+#ffffff .       .       .       .
+#ffffff #ffffff .       .       .
+#ffffff #ffffff #ffffff .       .
+#ffffff #ffffff .       .       .
+#ffffff .       .       .       .
+.       .       .       #ffffff .
+.       .       #ffffff #ffffff #ffffff
+.       #ffffff #ffffff #ffffff #ffffff
+.       .       #ffffff #ffffff #ffffff
+.       .       .       #ffffff .
+the moon can't be painted
+#ffffff
+none #ffffff
+.       #e63946 .       .       #e63946 .
+#e63946 .       .       .       .       #e63946
+.       .       #ff8fb1 #ff8fb1 .       .
+.       .       #ff8fb1 #ff8fb1 .       .
+#e63946 .       .       .       .       #e63946
+.       #e63946 .       .       #e63946 .
+.       .       .       .       .       .
+.       .       .       .       .       .
+.       .       #ff8fb1 #ff8fb1 .       .
+.       .       #ff8fb1 #ff8fb1 .       .
+.       .       .       .       .       .
+.       .       .       .       .       .
+k . . . k . .
+k . k . k . k
+#e63946 #457bdc .       .       #e63946 2
+#e63946 #457bdc .       #457bdc #e63946
+#e63946 .       .       .       #e63946 false
+.   .   .   .
+.   ink ink . 4
+.       .       .       .
+.       #731d23 #731d23 .
+ink .   .   ink
+.   ink ink .
+ink .   .   ink
+.   .   .   . #457bdc
+#233e6e .       .       #233e6e
+.       .       .       .
+c    dark dark c #808080
+#ff8fb1 #f48c42
+w w w #457bdc

@@ -15,12 +15,12 @@ char *fmt_str(const char *fmt, ...);
 
 // ---------- tokens ----------
 typedef enum {
-    T_EOF, T_NL, T_NUM, T_TEXT, T_ID, T_KW, T_OP
+    T_EOF, T_NL, T_NUM, T_TEXT, T_ID, T_KW, T_OP, T_DRAWING
 } TokKind;
 typedef struct {
     TokKind kind;
     Pos pos;
-    char *s;         // text of the token; for T_TEXT the raw contents
+    char *s;         // text of the token; for T_TEXT and T_DRAWING the raw contents
     bool tight;      // no space before this token
     int primes;      // f'' has 2
 } Token;
@@ -50,8 +50,10 @@ struct Expr {
 };
 typedef struct TypeRef { Pos pos; char *name; struct TypeRef *elem, *key; } TypeRef;
 typedef enum { S_VAR, S_LET, S_BOND, S_SET, S_IF, S_WHILE, S_FOR, S_REPEAT, S_RETURN, S_BREAK, S_CONTINUE, S_REWIND, S_EXPR, S_BLOCK, S_MATCH,
-    S_FLOW, S_WHY, S_IMAGINE, S_KEEP } StmtKind;
+    S_FLOW, S_WHY, S_IMAGINE, S_KEEP, S_ART } StmtKind;
 typedef struct Stmt Stmt;
+// The rows of an art block. dots: 1 + the place of the pixel's color in names, or 0 for an empty pixel.
+typedef struct { int w, h, n; unsigned short *dots; char **names; Pos *npos; } Drawing;
 typedef enum { BOND_EQUAL, BOND_LIMIT, BOND_WISH, BOND_RATE } BondKind;   // runtime/bond.c uses the same numbers
 struct Stmt {
     StmtKind kind;
@@ -60,11 +62,12 @@ struct Stmt {
     TypeRef *type;
     bool remember; long limit;
     int op;                           // compound assignment operator, or 0; S_BOND: BondKind
-    Expr *a, *b;
+    Expr *a, *b;                      // S_ART: width and height, or NULL
+    Drawing *art;
     Stmt *body, *other;
     Stmt **list; int nlist;           // S_BLOCK; S_MATCH: list[i] is the body of arms[i]
     Arm *arms;
-    char *text;                       // S_BOND: source text; `other` is the next part of 0 <= x <= 9
+    char *text;                       // S_ART: the rows; S_BOND: source text; `other` is the next part of 0 <= x <= 9
 };
 typedef enum { F_FN, F_MATH, F_DIVIDE, F_EXTERN } FuncKind;
 typedef struct Func Func;
@@ -89,6 +92,7 @@ typedef struct TypeDef { Pos pos; char *name; bool is_enum; VariantDef *v; int n
 typedef struct { Func *funcs; TypeDef *types; Stmt *top; } Program;
 Program parse(int file);
 Expr *parse_embedded(const char *text, Pos pos);
+Drawing *read_drawing(const char *text, Pos pos, bool (*is_color)(const char *name));
 
 // ---------- symbolic math (symbolic.c) ----------
 Func *find_func(const char *name);

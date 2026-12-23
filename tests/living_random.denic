@@ -1,0 +1,42 @@
+// Random changes; after each one every bond must be true for every pixel.
+var r, g: color
+bond g == r * 0.8 + rgb(10, 0, 0)
+r = "#102030"
+var dx, dy: num
+dx = 0; dy = 0
+remember art a 8 by 6 { r g . r; . g r . ; g }
+bond a[x, y] == a[7 - x, y]
+var b = art(7, 9)
+bond b[x, y] == a[x + dx, y - dy]
+var c = art(12, 12)
+bond c[x, y] == a[floor(x / 2), 5 - floor(y / 2)]
+var s = art(8, 6)
+bond s[x, y] == mix(a[x, y], g, 0.25)
+fn check(step: num) {
+    if not (abs(g.r - (r.r * 0.8 + 10)) < 0.01) { stop("shadow {step}") }
+    for y in 0..<12 { for x in 0..<12 {
+        if x < 8 and y < 6 and a[x, y] != a[7 - x, y] { stop("mirror {step}") }
+        if x < 7 and y < 9 and b[x, y] != a[x + dx, y - dy] { stop("moved {step}") }
+        if c[x, y] != a[floor(x / 2), 5 - floor(y / 2)] { stop("zoom {step}") }
+        if x < 8 and y < 6 and s[x, y] != mix(a[x, y], g, 0.25) { stop("mixed {step}") }
+    } }
+}
+fn any() -> color { return rgb(random(0, 255), random(0, 255), random(0, 255)) }
+for step in 1..600 {
+    let k = random(0, 9)
+    let x = random(-1, 12); let y = random(-1, 12)
+    let p = any()
+    if k == 0 { r = p }
+    if k == 1 { g = p }
+    if k == 2 { dx = random(-3, 3) }
+    if k == 3 { dy = random(-3, 3) }
+    if k == 4 { a[x, y] = p; if 0 <= x < 8 and 0 <= y < 6 { if a[x, y] != p { stop("lost a {step}") } } }
+    if k == 5 { b[x, y] = p; if 0 <= x < 7 and 0 <= y < 9 and 0 <= x + dx < 8 and 0 <= y - dy < 6 and b[x, y] != p { stop("lost b {step}") } }
+    if k == 6 { c[x, y] = p; if 0 <= x < 12 and 0 <= y < 12 and c[x, y] != p { stop("lost c {step}") } }
+    if k == 7 { a[x, y] = r }
+    if k == 8 { rewind a by random(0, 3) }
+    if k == 9 { a = a.turn().turn().flip_y() }
+    if step % 10 == 0 { check(step) }
+}
+check(0)
+print("every bond held")

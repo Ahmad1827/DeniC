@@ -1,0 +1,2 @@
+art a 4 by 4
+bond a[x, x] == a[3 - x, x]

@@ -1,0 +1,64 @@
+.     r     r     .     r     r     .
+r     r     r     r     r     r     r
+.     r     r     r     r     r     .
+.     .     r     light r     .     .
+.     .     .     r     .     .     .
+.     .     .     .     .     .     .
+7 by 6 pixels, at 3, 3: #ff8fb1 outside: none
+. k k
+k k .
+. k k
+k . k
+k k k
+. k .
+true true false
+k       k       #731d23
+#008000 k       k
+k       k       .
+none true [#000000, #731d23, #008000]
+#457bdc .       .       .       #457bdc .
+#ffd166 #457bdc .       .       .       #457bdc
+#ffd166 #ffd166 #457bdc .       .       .
+#ffd166 #ffd166 #ffd166 #457bdc .       .
+.       .       .       .
+#457bdc .       .       .
+#ff7f7f k       k
+#ff7f7f #ffffff k
+k k .
+. k k
+k k .
+var r: color = "#e63946"
+var light: color = "#ff8fb1"
+art love 7 by 6 {
+    .     r     r     .     r     r     .
+    r     r     r     r     r     r     r
+    .     r     r     r     r     r     .
+    .     .     r     light r     .     .
+    .     .     .     r     .     .     .
+    .     .     .     .     .     .     .
+}
+
+var k: color = "#000000"
+var b: color = "#731d23"
+var c: color = "#008000"
+art a 3 by 3 {
+    k k b
+    c k k
+    k k .
+}
+
+red   white blue 2 var red: color = "#e63946"
+var white: color = "#ffffff"
+var blue: color = "#457bdc"
+art flag 3 by 1 {
+    red   white blue
+}
+
+true false Sprite(look: k k .
+. . k
+k k ., place: (1, 2))
+2 none #000000 false
+k . 0
+0 true 
+k .
+5000

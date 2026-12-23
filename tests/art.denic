@@ -1,0 +1,75 @@
+// Pixel art: a grid of pixels, written as a drawing.
+let r: color = "#e63946"
+let light = "pink"           // a text works as a color too
+art heart 7 by 6 {
+    .rr.rr.                  // one letter for each pixel
+    rrrrrrr
+    . r r r r r .            // or names with spaces between them
+    . . r light r . .
+    ...r
+}
+print(heart)
+print(heart.width, "by", heart.height, "pixels, at 3, 3:", heart[3, 3], "outside:", heart[-1, 99])
+
+let k = "black"
+art arrow { kk.; .kk; kk. }  // without a size it fits the drawing
+print(arrow.flip_x())
+print(arrow.turn())
+print(arrow.flip_y() == arrow, arrow.turn().turn() == arrow.flip_x(), arrow == heart)
+
+// Pixels can be changed one by one, and copies stay apart.
+var picture = arrow
+picture[2, 0] = "red"
+picture[0, 1] = hue(120) * 0.5
+picture[2, 0] *= 0.5
+picture[9, 9] = "red"        // outside: nothing happens
+print(picture)
+print(arrow[2, 0], picture != arrow, picture.colors())
+
+art canvas 6 by 4            // empty
+for x in 0..<canvas.width { canvas[x, x % 4] = "blue" }
+print(canvas.pour(0, 3, "yellow"))
+print(canvas.crop(3, 2, 4, 2))
+print(art(3, 2, "white").paste(arrow, 1, 0).paste(art(1, 2, "#ff000080"), 0, 0))
+show(arrow)
+
+// Art as source text, ready for another program.
+print(heart.code("love"))
+print(picture.code("a"))
+
+art flag { red white blue }  // names of known colors work as well
+print(flag, [flag, art(1, 1)].len, flag.code("flag"))
+
+struct Sprite { look: art, place: vec2 }
+var s = Sprite(arrow, vec2(1, 2))
+var t = s
+t.look[1, 1] = none
+print(s.look == arrow, t.look == arrow, t)
+var frames: [art] = [arrow]
+frames.push(arrow.turn())
+frames[0][0, 0] = none
+print(frames.len, frames[0][0, 0], arrow[0, 0], frames.contains(arrow))
+remember art diary 2 by 1 { k . }
+diary[1, 0] = k
+diary[0, 0] = none
+rewind diary by 2
+print(diary, diary.changes)
+var later: art
+print(later.width, later == art(0, 0), later)
+fn stamp(a: art) -> art {
+    art dot { k }
+    return a.paste(dot, 0, 0)
+}
+print(stamp(art(2, 1)))
+
+// Art made with art(..) can be used in divide, whose halves run at the same time.
+divide painted(l: [num]) -> num {
+    one n => {
+        var a = art(3, 3)
+        a[n % 3, 1] = "red"
+        a = a.pour(0, 0, "blue").turn()
+        return if a[1, n % 3] == "red" and a[2, 0] == "blue" then 1 else 0
+    }
+    two l, r => l + r
+}
+print(painted(1..5000))

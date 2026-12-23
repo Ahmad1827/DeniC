@@ -168,12 +168,15 @@ void dn_parallel(void (*f)(void *), void *a, void *b) {
 }
 
 // ---------- lists ----------
-static size_t stride(char k) { return k == 'n' || k == 'v' || k == 'c' ? 16 : 8; }
+static size_t stride(char k) { return k == 'n' || k == 'v' || k == 'c' || k == 'k' ? 16 : 8; }
+struct Art;
 void *dn_copy(const void *p, const char *desc);          // data.c
 bool dn_eq(const void *a, const void *b, const char *desc);
-static char *struct_text(const Slot *s, const char *desc), *complex_text(Vec2 a);
+static char *struct_text(const Slot *s, const char *desc), *complex_text(Vec2 a), *color_text(Num c), *art_text(const struct Art *a);   // art.c
+bool dn_color_eq(Num a, Num b);
 struct Map; static char *map_text(const struct Map *m, const char *desc);
-static bool has_ptrs(char k) { return k != 'r' && k != 'b' && k != 'v' && k != 'c'; }
+static bool is_ref(char k) { return k == '[' || k == '{' || k == 's' || k == 'a'; }
+static bool has_ptrs(char k) { return k != 'r' && k != 'b' && k != 'v' && k != 'c' && k != 'k'; }
 List *dn_list(int64_t len, const char *desc) {   // desc describes the elements
     List *l = dn_alloc(sizeof(List), true);
     l->len = l->cap = len;
@@ -183,7 +186,7 @@ List *dn_list(int64_t len, const char *desc) {   // desc describes the elements
 List *dn_list_copy(const List *l, const char *desc) {
     List *r = dn_list(l->len, desc);
     if (l->len) memcpy(r->data, l->data, (size_t)l->len * stride(*desc));
-    if (*desc == '[' || *desc == '{' || *desc == 's') for (int64_t i = 0; i < l->len; i++) ((void **)r->data)[i] = dn_copy(((void **)l->data)[i], desc);
+    if (is_ref(*desc)) for (int64_t i = 0; i < l->len; i++) ((void **)r->data)[i] = dn_copy(((void **)l->data)[i], desc);
     return r;
 }
 void *dn_list_at(const List *l, int64_t i, int64_t es) {
@@ -217,6 +220,7 @@ static int slot_cmp(const void *a, const void *b, char k) {
         case 'r': { double x = *(double *)a, y = *(double *)b; return (x > y) - (x < y); }
         case 't': return strcmp(*(char **)a, *(char **)b);
         case 'b': return *(bool *)a - *(bool *)b;
+        case 'k': return !dn_color_eq(*(Num *)a, *(Num *)b);
         default: { const Vec2 *x = a, *y = b; return x->x != y->x || x->y != y->y; }
     }
 }
@@ -225,7 +229,7 @@ bool dn_list_eq(const List *a, const List *b, const char *desc) {
     size_t s = stride(*desc);
     for (int64_t i = 0; i < a->len; i++) {
         void *x = a->data + (size_t)i * s, *y = b->data + (size_t)i * s;
-        if (*desc == '[' || *desc == '{' || *desc == 's' ? !dn_eq(*(void **)x, *(void **)y, desc) : slot_cmp(x, y, *desc) != 0) return false;
+        if (is_ref(*desc) ? !dn_eq(*(void **)x, *(void **)y, desc) : slot_cmp(x, y, *desc) != 0) return false;
     }
     return true;
 }
@@ -426,7 +430,9 @@ char *dn_text_of(const void *slot, const char *d) {
         case 'b': return *(const bool *)slot ? "true" : "false";
         case 't': return *(char *const *)slot;
         case 'c': return complex_text(*(const Vec2 *)slot);
+        case 'k': return color_text(*(const Num *)slot);
         case 's': return struct_text(*(Slot *const *)slot, d);
+        case 'a': return art_text(*(struct Art *const *)slot);
         case '{': return map_text(*(struct Map *const *)slot, d);
         case 'v': {
             char *p[2] = {dn_real_text(((const Vec2 *)slot)->x), dn_real_text(((const Vec2 *)slot)->y)};

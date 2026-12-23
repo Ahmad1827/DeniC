@@ -13,6 +13,16 @@ static char *slice(const char *a, const char *b) {
     memcpy(s, a, (size_t)(b - a));
     return s;
 }
+// After `art heart` or `art heart 8 by 7`, a { starts a drawing: rows of pixels instead of statements.
+static bool drawing_ahead(Token *t, int n) {
+    int i = n;
+    while (i && t[i - 1].kind != T_NL && !(t[i - 1].kind == T_OP && strchr("{}", t[i - 1].s[0]))) i--;
+    if (i < n && t[i].kind == T_KW && !strcmp(t[i].s, "remember")) { i++; if (i < n && t[i].kind == T_NUM) i++; }
+    if (i + 1 >= n || t[i].kind != T_ID || strcmp(t[i].s, "art") || t[i + 1].kind != T_ID) return false;
+    if (i + 2 == n) return true;
+    for (i += 3; i < n; i++) if (t[i].kind == T_KW && !strcmp(t[i].s, "by")) return true;
+    return false;
+}
 static bool idstart(char c) { return isalpha((unsigned char)c) || c == '_' || (c & 0x80); }
 
 Token *lex(const char *text, Pos start, int *count) {
@@ -74,6 +84,16 @@ Token *lex(const char *text, Pos start, int *count) {
         const char *op = NULL;
         for (int i = 0; operators[i]; i++) if (!strncmp(p, operators[i], strlen(operators[i]))) { op = operators[i]; break; }
         if (!op) error_at(pos, "I don't know the character '%c'", *p);
+        if (*op == '{' && drawing_ahead(t, n)) {
+            const char *s = ++p;
+            while (*p && *p != '}') {
+                if (p[0] == '/' && p[1] == '/') { while (*p && *p != '\n') p++; continue; }
+                if (*p++ == '\n') { ln++; line = p; }
+            }
+            if (!*p) error_at(pos, "this { is never closed");
+            ADD(T_DRAWING, slice(s, p++), pos);
+            continue;
+        }
         if (strchr("([{", *op)) {
             if (depth == 256) error_at(pos, "brackets are nested too deeply");
             nest[depth++] = *op;

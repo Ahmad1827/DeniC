@@ -14,7 +14,8 @@ typedef struct { const char *name; int n; const char **fields, **descs; FieldRul
 typedef struct { Variant *v; int n; } TypeInfo;
 static TypeInfo *types;
 static int ntypes;
-static bool is_ref(char k) { return k == '[' || k == '{' || k == 's'; }
+static struct Art *art_new(int64_t w, int64_t h), *art_copy(const struct Art *a);     // art.c
+static bool art_eq(const struct Art *a, const struct Art *b);
 
 // Called once per variant (field == NULL) and once per field, before the program starts.
 void dn_type_add(int type, const char *variant, const char *field, const char *desc) {
@@ -99,6 +100,7 @@ List *dn_map_vals(const Map *m, const char *desc) { return m->vals ? dn_list_cop
 // ---------- generic copy, equality, default values, printing ----------
 void *dn_copy(const void *p, const char *desc) {
     if (*desc == '[') return dn_list_copy(p, desc + 1);
+    if (*desc == 'a') return art_copy(p);
     if (*desc == '{') {
         const Map *a = p; Map *m = dn_map(desc);
         if (!a->len) return m;
@@ -118,6 +120,7 @@ void *dn_copy(const void *p, const char *desc) {
 static bool slot_eq(const void *a, const void *b, const char *desc);
 bool dn_eq(const void *a, const void *b, const char *desc) {
     if (*desc == '[') return dn_list_eq(a, b, desc + 1);
+    if (*desc == 'a') return art_eq(a, b);
     if (*desc == '{') {
         const Map *x = a, *y = b;
         if (x->len != y->len) return false;
@@ -146,6 +149,7 @@ void dn_zero(void *slot, const char *desc) {
         case 'v': case 'c': *(Vec2 *)slot = (Vec2){0, 0}; break;
         case 'k': *(Num *)slot = (Num){0, 0}; break;     // transparent
         case 'm': *(Mat **)slot = mat_new(0, 0); break;
+        case 'a': *(struct Art **)slot = art_new(0, 0); break;
         case '[': *(List **)slot = dn_list(0, desc + 1); break;
         case '{': *(Map **)slot = dn_map(desc); break;
         default: {

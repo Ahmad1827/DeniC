@@ -1,0 +1,4 @@
+let r = "red"
+art heart {
+    . r x
+}

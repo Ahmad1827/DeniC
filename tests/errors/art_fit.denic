@@ -1,0 +1,2 @@
+let r = "red"
+art heart 2 by 1 { r r r }

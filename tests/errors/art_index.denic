@@ -1,0 +1,2 @@
+let a = art(2, 2)
+print(a[1])

@@ -332,6 +332,60 @@ static Stmt *bond(bool wish) {   // after the word `bond` or `wish`
     }
     return head;
 }
+// Rows of pixels: `. r r .`, or `.rr.` if every color has a name of one letter.
+static Drawing *drawing(Token *tok) {
+    Drawing *d = xalloc(sizeof *d);
+    int nn = 0, nd = 0, cap = 0, *widths = NULL, nw = 0;
+    unsigned short *all = NULL;       // the rows one after another, each as long as it was written
+    Pos pos = tok->pos;
+    const char *p = tok->s, *line = p - pos.col;
+    while (*p) {
+        const char *end = p + strcspn(p, "\n;"), *stop = end, *c = strstr(p, "//");
+        if (c && c < end) stop = c, end = c + strcspn(c, "\n");
+        while (p < stop && strchr(" \t\r", *p)) p++;
+        while (stop > p && strchr(" \t\r", stop[-1])) stop--;
+        bool spaced = false;
+        int w = 0;
+        for (const char *q = p; q < stop; q++) spaced |= *q == ' ' || *q == '\t';
+        while (p < stop) {
+            size_t k = 1;
+            if (spaced) k = strcspn(p, " \t\r\n;/"); else while ((p[k] & 0xC0) == 0x80) k++;
+            if (!k) k = 1;
+            Pos at = {pos.line, (int)(p - line) + 1, pos.file};
+            char *name = fmt_str("%.*s", (int)k, p);
+            int i = 0;
+            if (strcmp(name, ".")) {
+                for (const char *q = name; *q; q++) if (!(*q & 0x80) && *q != '_' && !(*q >= 'a' && *q <= 'z') && !(*q >= 'A' && *q <= 'Z') && (q == name || *q < '0' || *q > '9'))
+                    error_at(at, "a pixel is a dot or the name of a color, not '%s'", name);
+                while (i < d->n && strcmp(d->names[i], name)) i++;
+                if (i == d->n) { PUSH(d->npos, nn, at); PUSH(d->names, d->n, name); }
+                if (++i > 65535) error_at(at, "too many colors");
+            }
+            if (nd == cap) { unsigned short *u = xalloc(sizeof *u * (size_t)(cap = cap ? cap * 2 : 256)); if (nd) memcpy(u, all, sizeof *u * (size_t)nd); all = u; }
+            all[nd++] = (unsigned short)i;
+            w++;
+            p += k;
+            while (p < stop && strchr(" \t", *p)) p++;
+        }
+        if (w) { PUSH(widths, nw, w); if (w > d->w) d->w = w; }
+        p = end;
+        if (*p && *p++ == '\n') { pos.line++; line = p; }
+    }
+    d->h = nw;
+    d->dots = xalloc(sizeof *all * (size_t)(d->w * d->h + 1));
+    for (int y = 0, i = 0; y < d->h; i += widths[y++]) memcpy(d->dots + y * d->w, all + i, sizeof *all * (size_t)widths[y]);
+    return d;
+}
+static void art(Stmt *s) {   // after the word `art`
+    s->kind = S_ART;
+    int n = 0;
+    PUSH(s->npos, n, t->pos);
+    char *nm = ident("a name");
+    PUSH(s->names, s->n, nm);
+    if (t->kind != T_DRAWING) { s->a = expr(); expect("by"); s->b = expr(); }
+    if (t->kind == T_DRAWING) s->art = drawing(t++);
+    else s->art = xalloc(sizeof(Drawing));
+}
 static Stmt *stmt(void) {
     Stmt *s = new_stmt(S_EXPR);
     if (is("remember") || is("var")) {
@@ -344,6 +398,7 @@ static Stmt *stmt(void) {
                 t++;
             }
         }
+        if (word("art")) { t++; art(s); end_stmt(); return s; }
         expect("var"); names(s);
         if (accept(":")) s->type = type();
         if (accept("=")) { skip_nl(); s->a = expr(); }
@@ -353,7 +408,8 @@ static Stmt *stmt(void) {
         if (s->n > 1) error_at(s->npos[1], "let defines one name at a time");
         if (accept(":")) s->type = type();
         expect("="); skip_nl(); s->a = expr();
-    } else if (is("bond") || word("wish")) {
+    } else if (word("art")) { t++; art(s); }
+    else if (is("bond") || word("wish")) {
         bool wish = !is("bond");
         t++;
         s = bond(wish);

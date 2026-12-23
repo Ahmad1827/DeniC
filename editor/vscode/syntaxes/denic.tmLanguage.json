@@ -17,6 +17,9 @@
           "include": "#text"
         },
         {
+          "include": "#art"
+        },
+        {
           "include": "#statements"
         },
         {
@@ -229,11 +232,11 @@
         },
         {
           "name": "support.type.denic",
-          "match": "\\b(num|real|complex|bool|text|vec2|vec|mat)\\b"
+          "match": "\\b(num|real|complex|bool|text|color|art|vec2|vec|mat)\\b"
         },
         {
           "name": "support.function.denic",
-          "match": "\\b(abs|all|any|append_file|arg|args|atan2|atan|asin|acos|ceil|clock|conj|contains|cos|cosh|det|dist|dot|ends|exp|fft|file_exists|fill|filter|find|floor|formula|gcd|get|has|identity|ifft|im|input|integral|inverse|join|keys|lcm|ln|log10|lower|map|max|merge|min|norm|plot|pop|print|push|random|re|read_file|reduce|remove|replace|reverse|root|roots|round|sin|sinh|slice|solve|sort|sort_by|split|sqrt|starts|stop|sum|tan|tanh|transpose|trim|unit|upper|values|write_file)(?=\\()"
+          "match": "\\b(abs|acos|all|any|append_file|arg|args|asin|atan2|atan|ceil|clock|code|colors|conj|contains|cos|cosh|crop|det|dist|dot|ends|exp|fade|fft|file_exists|fill|filter|find|flip_x|flip_y|floor|formula|gcd|get|has|hue|identity|ifft|im|input|integral|inverse|join|keys|lcm|ln|log10|lower|map|max|merge|min|mix|norm|paste|plot|pop|pour|print|push|random|re|read_file|reduce|remove|replace|reverse|rgb|root|roots|round|save|show|sin|sinh|slice|solve|sort|sort_by|split|sqrt|starts|stop|sum|tan|tanh|transpose|trim|turn|unit|upper|values|write_file)(?=\\()"
         },
         {
           "match": "([A-Za-z_\\x{80}-\\x{10ffff}][A-Za-z0-9_\\x{80}-\\x{10ffff}]*)('*)(?=\\()",
@@ -260,6 +263,10 @@
               "name": "variable.other.property.denic"
             }
           }
+        },
+        {
+          "name": "constant.language.denic",
+          "match": "\\bnone\\b(?!\\s*=>)"
         },
         {
           "name": "constant.language.denic",
@@ -291,6 +298,66 @@
         {
           "name": "keyword.operator.denic",
           "match": "\\.\\.<|\\.\\.|->|=>|==|!=|<=|>=|[-+*/]=|[-+*/%^<>=!]"
+        }
+      ]
+    },
+    "art": {
+      "patterns": [
+        {
+          "name": "meta.art.denic",
+          "begin": "(?:^|(?<=[{};]))\\s*(?:(remember)\\s+(?:(\\d+)\\s+)?)?(art)\\s+([A-Za-z_\\x{80}-\\x{10ffff}][A-Za-z0-9_\\x{80}-\\x{10ffff}]*)([^{}/;=]*)(\\{)",
+          "end": "\\}",
+          "beginCaptures": {
+            "1": {
+              "name": "keyword.control.bond.denic"
+            },
+            "2": {
+              "name": "constant.numeric.denic"
+            },
+            "3": {
+              "name": "storage.type.denic"
+            },
+            "4": {
+              "name": "variable.other.denic"
+            },
+            "5": {
+              "patterns": [
+                {
+                  "include": "#code"
+                }
+              ]
+            }
+          },
+          "patterns": [
+            {
+              "include": "#comment"
+            },
+            {
+              "name": "comment.block.empty-pixel.denic",
+              "match": "\\."
+            },
+            {
+              "name": "constant.other.color.denic",
+              "match": "[A-Za-z_\\x{80}-\\x{10ffff}][A-Za-z0-9_\\x{80}-\\x{10ffff}]*"
+            }
+          ]
+        },
+        {
+          "match": "(?:^|(?<=[{};]))\\s*(?:(remember)\\s+(?:(\\d+)\\s+)?)?(art)\\s+([A-Za-z_\\x{80}-\\x{10ffff}][A-Za-z0-9_\\x{80}-\\x{10ffff}]*)(?=\\s*($|;|//|[0-9A-Za-z_(]))",
+          "captures": {
+            "1": {
+              "name": "keyword.control.bond.denic"
+            },
+            "2": {
+              "name": "constant.numeric.denic"
+            },
+            "3": {
+              "name": "storage.type.denic"
+            },
+            "4": {
+              "name": "variable.other.denic"
+            }
+          }
         }
       ]
     }

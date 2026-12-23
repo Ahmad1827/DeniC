@@ -88,5 +88,31 @@
       "}"
     ],
     "description": "A game window"
+  },
+  "Art": {
+    "prefix": "art",
+    "body": [
+      "art ${1:heart} {",
+      "\t. ${2:red} .",
+      "\t$0",
+      "}"
+    ],
+    "description": "A picture made of pixels"
+  },
+  "Mirror": {
+    "prefix": "mirror",
+    "body": [
+      "bond ${1:heart}[x, y] == ${1:heart}[${2:7} - x, y]"
+    ],
+    "description": "Draw one half, the other follows"
+  },
+  "Animation": {
+    "prefix": "animation",
+    "body": [
+      "var frames: [art] = []",
+      "for i in 1..${1:30} { flow 1/${2:15}; frames.push(${3:picture}) }",
+      "frames.save(\"${3:picture}.gif\", ${4:8}, ${2:15})"
+    ],
+    "description": "Save moving art as a GIF"
   }
 }

@@ -224,7 +224,7 @@ divide biggest(a: [num]) -> num {
 }
 ```
 
-`none` handles an empty list and is optional. A case can also be a block: `two l, r => { ... return x }`. Lists of 512 or more items are split across CPU cores, so the cases can't print, read input, use `random`, change shared variables, or use `imagine`, `flow`, art blocks, or bonds other than those inside structs.
+`none` handles an empty list and is optional. A case can also be a block: `two l, r => { ... return x }`. Lists of 512 or more items are split across CPU cores, so the cases can't print, read input, use `random`, change shared variables, or use `imagine`, `flow`, art blocks (`art(8, 8)` is fine), or bonds other than those inside structs.
 
 ## Pixel art
 

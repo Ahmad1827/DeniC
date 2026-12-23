@@ -1960,6 +1960,7 @@ static bool changes_local(Expr *e, NameList *l) { while (e->kind == E_INDEX || e
 static bool pure_stmt(Stmt *s, NameList *l) {
     if (!s) return true;
     if (s->kind == S_BOND || s->kind == S_REWIND || s->kind == S_FLOW || s->kind == S_WHY || s->kind == S_IMAGINE || s->remember) return impure(s->pos, "uses bonds or memory");
+    if (s->kind == S_ART) return impure(s->pos, "draws living art; use art(width, height) here");
     if (s->kind == S_SET && !changes_local(s->a, l)) return impure(s->pos, "changes a shared variable");
     if (!pure_expr(s->a) || !pure_expr(s->b) || !pure_stmt(s->body, l) || !pure_stmt(s->other, l)) return false;
     for (int i = 0; i < s->nlist; i++) if (!pure_stmt(s->list[i], l)) return false;

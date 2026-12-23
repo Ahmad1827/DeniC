@@ -61,3 +61,15 @@ fn stamp(a: art) -> art {
     return a.paste(dot, 0, 0)
 }
 print(stamp(art(2, 1)))
+
+// Art made with art(..) can be used in divide, whose halves run at the same time.
+divide painted(l: [num]) -> num {
+    one n => {
+        var a = art(3, 3)
+        a[n % 3, 1] = "red"
+        a = a.pour(0, 0, "blue").turn()
+        return if a[1, n % 3] == "red" and a[2, 0] == "blue" then 1 else 0
+    }
+    two l, r => l + r
+}
+print(painted(1..5000))

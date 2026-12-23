@@ -872,6 +872,11 @@ static Val map_list(Expr *fe, Val l, Pos pos) {
     loop_end(lp);
     return (Val){list_of(r.t), out};
 }
+// Painting with a variable that the art is bonded to keeps the link to it.
+static V ink_for(Expr *art, Expr *color) {
+    Sym *a = art->kind == E_ID ? lookup(art->s) : NULL, *c = color->kind == E_ID ? lookup(color->s) : NULL;
+    return a && c && a->kind == Y_CELL && c->kind == Y_CELL ? RT("dn_ink", a->v, c->v) : ci32(0);
+}
 // The larger built-ins: lists, maps, text, complex numbers, files, plots.
 static bool gen_builtin2(Expr *e, Type *want, Val *out) {
     const char *f = e->a->s;
@@ -991,7 +996,7 @@ static bool gen_builtin2(Expr *e, Type *want, Val *out) {
     if (IS("turn")) { need(e, 1, "art.turn()"); OUT(&ART, RT("dn_art_turn", as(x[0], &ART))); }
     if (IS("crop")) { need(e, 5, "art.crop(x, y, width, height)"); V a = as(x[0], &ART), n[4]; for (int i = 0; i < 4; i++) n[i] = as_int(x[i + 1]); OUT(&ART, RT("dn_art_crop", a, n[0], n[1], n[2], n[3])); }
     if (IS("paste")) { need(e, 4, "art.paste(other, x, y)"); V a = as(x[0], &ART), b = as(x[1], &ART), px = as_int(x[2]), py = as_int(x[3]); OUT(&ART, RT("dn_art_paste", a, b, px, py)); }
-    if (IS("pour")) { need(e, 4, "art.pour(x, y, color)"); V a = as(x[0], &ART), px = as_int(x[1]), py = as_int(x[2]); OUT(&ART, RT("dn_art_pour", a, px, py, as(x[3], &COLOR))); }
+    if (IS("pour")) { need(e, 4, "art.pour(x, y, color)"); V a = as(x[0], &ART), px = as_int(x[1]), py = as_int(x[2]); OUT(&ART, RT("dn_art_pour", a, px, py, as(x[3], &COLOR), ink_for(x[0], x[3]))); }
     if (IS("colors")) { need(e, 1, "art.colors()"); OUT(list_of(&COLOR), RT("dn_art_colors", as(x[0], &ART))); }
     if (IS("code")) { need(e, 2, "art.code(\"name\")"); V a = as(x[0], &ART); OUT(&TEXT, RT("dn_art_code", a, as(x[1], &TEXT))); }
     if (IS("show")) { need(e, 1, "show(art)"); RT("dn_show", as(x[0], &ART)); OUT(&NONE, NULL); }
@@ -1224,10 +1229,10 @@ static Val gen_builtin(Expr *e, Type *want) {
     error_at(e->pos, "I don't know a function called '%s'", f);
 }
 
-// Game functions live in runtime/game.c. Signature letters: v vec2, r real, t text, k color, n whole number; result b, r, v or - for nothing.
+// Game functions live in runtime/game.c. Signature letters: v vec2, r real, t text, k color, a art, n whole number; result b, r, v or - for nothing.
 static const struct { const char *name, *sig; } game_fns[] = {
     {"window.start", "-nnt"}, {"window.open", "b"}, {"window.dt", "r"}, {"window.time", "r"}, {"window.close", "-"}, {"window.screenshot", "-t"},
-    {"draw.clear", "-k"}, {"draw.circle", "-vrk"}, {"draw.triangle", "-vvvk"}, {"draw.image", "-tvr"}, {"sound.tone", "-rr"}, {"sound.play", "-t"}, {"key.released", "bt"}, {"draw.ring", "-vrrk"}, {"draw.rect", "-vvk"}, {"draw.line", "-vvrk"}, {"draw.heart", "-vrk"}, {"draw.text", "-tvrk"}, {"draw.text_width", "rtr"},
+    {"draw.clear", "-k"}, {"draw.circle", "-vrk"}, {"draw.triangle", "-vvvk"}, {"draw.image", "-tvr"}, {"draw.art", "-avr"}, {"sound.tone", "-rr"}, {"sound.play", "-t"}, {"key.released", "bt"}, {"draw.ring", "-vrrk"}, {"draw.rect", "-vvk"}, {"draw.line", "-vvrk"}, {"draw.heart", "-vrk"}, {"draw.text", "-tvrk"}, {"draw.text_width", "rtr"},
     {"key.down", "bt"}, {"key.pressed", "bt"}, {"mouse.pos", "v"}, {"mouse.down", "b"}, {"mouse.pressed", "b"},
 };
 static bool is_game(const char *s) { return !strcmp(s, "window") || !strcmp(s, "draw") || !strcmp(s, "key") || !strcmp(s, "mouse") || !strcmp(s, "sound"); }
@@ -1242,6 +1247,7 @@ static Val gen_game(Expr *e) {
             case 'v': { V a = as(e->args[j], &VEC2); v[k++] = part(a, 0); v[k++] = part(a, 1); break; }
             case 'r': v[k++] = as(e->args[j], &REAL); break;
             case 't': v[k++] = as(e->args[j], &TEXT); break;
+            case 'a': v[k++] = as(e->args[j], &ART); break;
             case 'k': v[k++] = RT("dn_color_rgba", as(e->args[j], &COLOR)); break;
             default:  v[k++] = as_int(e->args[j]); break;
         }
@@ -1756,9 +1762,7 @@ static void gen_paint(Stmt *s) {  // heart[x, y] = color
     Place p = open_place(e->a, false);
     if (p.t->k != K_ART) error_at(e->pos, "items of %s can't be changed", p.t->name);
     V c = coerce(v, &COLOR, s->b->pos), x = as_int(e->b), y = as_int(e->c);
-    Sym *ink = s->b->kind == E_ID && !s->op && e->a->kind == E_ID ? lookup(s->b->s) : NULL;    // painting with a variable keeps the link to it
-    bool linked = ink && ink->kind == Y_CELL && p.root->kind == Y_CELL;
-    RT("dn_art_put", load(ptr, p.addr), x, y, c, linked ? RT("dn_ink", p.root->v, ink->v) : ci32(0));
+    RT("dn_art_put", load(ptr, p.addr), x, y, c, s->op ? ci32(0) : ink_for(e->a, s->b));
     close_place(p, NULL, 0, 0);
 }
 static void gen_set(Stmt *s) {

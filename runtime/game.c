@@ -88,6 +88,17 @@ void dng_draw_image(const char *path, double x, double y, double scale) {   // e
     }
     DrawTextureEx(cache[i].t, v2(x, y), 0, (float)scale, WHITE);
 }
+typedef struct { int64_t w, h; struct { uint32_t rgba, ink; } px[]; } Art;   // as in runtime/art.c
+void dng_draw_art(const Art *a, double x, double y, double scale) {   // sharp squares, without gaps at any scale
+    need_window();
+    for (int64_t j = 0; j < a->h; j++) for (int64_t i = 0, k; i < a->w; i = k) {
+        uint32_t c = a->px[j * a->w + i].rgba;
+        for (k = i + 1; k < a->w && a->px[j * a->w + k].rgba == c; k++) ;
+        if (!(c & 255)) continue;
+        float l = floorf((float)(x + (double)i * scale)), r = floorf((float)(x + (double)k * scale)), t = floorf((float)(y + (double)j * scale)), b = floorf((float)(y + (double)(j + 1) * scale));
+        DrawRectangleRec((Rectangle){l, t, r - l, b - t}, rgba(c));
+    }
+}
 static int audio(void) {
     static int state;
     if (!state) {

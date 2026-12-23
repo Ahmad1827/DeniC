@@ -136,9 +136,9 @@ Art *dn_art_paste(const Art *a, const Art *top, int64_t x0, int64_t y0) {
         if (inside(r, x0 + x, y0 + y)) { Pixel *p = &r->px[(y0 + y) * r->w + x0 + x]; *p = over(top->px[y * top->w + x], *p); }
     return r;
 }
-Art *dn_art_pour(const Art *a, int64_t x, int64_t y, Num color) {   // everything of the same color that touches (x, y)
+Art *dn_art_pour(const Art *a, int64_t x, int64_t y, Num color, uint32_t ink) {   // everything of the same color that touches (x, y)
     Art *r = art_copy(a);
-    Pixel with = {dn_color_rgba(color), 0};
+    Pixel with = {dn_color_rgba(color), ink};
     if (!inside(r, x, y)) return r;
     uint32_t old = pixel_at(r, x, y).rgba;
     if (old == with.rgba) return r;

@@ -125,3 +125,9 @@ var seen: color
 bond seen == arrow[0, 0]
 arrow[0, 0] = "orange"
 print(pixel, seen)
+
+var w: color = "white"
+art glass 3 by 1 { w . . }
+glass = glass.pour(2, 0, w)             // poured with a variable: linked to it as well
+w = "blue"
+print(glass, glass[2, 0])

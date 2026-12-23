@@ -1,0 +1,14 @@
+#e63946 #a12831
+#183149 #112233
+#965a91
+#1ac7ba true
+#ffffff #ffffff true
+#008080 #149494 #006480 #00ffff
+0 128 128 255
+#ff0000 #ffff00 #00ff00 #0000ff #0000ff #ff8000
+#00808080 none none true true false
+[#ffd166, #bf9d4d, #806933, #40341a]
+{heart: #008080, sky: #80c0c0} a #008080 text
+Shades(base: #204060, dark: #102030)
+#ff8fb1 [#008080, #e63946] #008080
+#123456

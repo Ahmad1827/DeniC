@@ -144,6 +144,7 @@ void dn_zero(void *slot, const char *desc) {
         case 'b': *(bool *)slot = false; break;
         case 't': *(char **)slot = ""; break;
         case 'v': case 'c': *(Vec2 *)slot = (Vec2){0, 0}; break;
+        case 'k': *(Num *)slot = (Num){0, 0}; break;     // transparent
         case 'm': *(Mat **)slot = mat_new(0, 0); break;
         case '[': *(List **)slot = dn_list(0, desc + 1); break;
         case '{': *(Map **)slot = dn_map(desc); break;

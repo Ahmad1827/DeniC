@@ -2,6 +2,7 @@
 #include "num.c"
 #include "rt.c"
 #include "data.c"
+#include "art.c"
 #include "bond.c"
 #include <signal.h>
 

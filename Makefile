@@ -6,17 +6,17 @@ SRC = $(wildcard src/*.c)
 
 all: build/denic build/runtime.bc build/game.o
 
-build/denic: $(SRC) src/denic.h
+build/denic: $(SRC) src/denic.h runtime/color.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(SRC) -o $@ $(LDLIBS)
 
 # Frame pointers: rt.c uses setjmp, which hides rbp from the garbage collector.
-build/runtime.bc: $(wildcard runtime/*.c) runtime/rt.h
+build/runtime.bc: $(wildcard runtime/*.c) runtime/rt.h runtime/color.h
 	@mkdir -p build
 	$(CC) -std=gnu17 -O2 -fPIC -fno-omit-frame-pointer -Wall -Wextra -emit-llvm -c runtime/all.c -o $@
 
 # Only needed for games. Without raylib everything else still works.
-build/game.o: runtime/game.c
+build/game.o: runtime/game.c runtime/color.h
 	@mkdir -p build
 	$(CC) -std=gnu17 -O2 -fPIC -Wall -Wextra -I/usr/local/include -c $< -o $@ || echo "raylib not found: games are disabled"
 

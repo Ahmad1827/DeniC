@@ -168,12 +168,13 @@ void dn_parallel(void (*f)(void *), void *a, void *b) {
 }
 
 // ---------- lists ----------
-static size_t stride(char k) { return k == 'n' || k == 'v' || k == 'c' ? 16 : 8; }
+static size_t stride(char k) { return k == 'n' || k == 'v' || k == 'c' || k == 'k' ? 16 : 8; }
 void *dn_copy(const void *p, const char *desc);          // data.c
 bool dn_eq(const void *a, const void *b, const char *desc);
-static char *struct_text(const Slot *s, const char *desc), *complex_text(Vec2 a);
+static char *struct_text(const Slot *s, const char *desc), *complex_text(Vec2 a), *color_text(Num c);   // art.c
+bool dn_color_eq(Num a, Num b);
 struct Map; static char *map_text(const struct Map *m, const char *desc);
-static bool has_ptrs(char k) { return k != 'r' && k != 'b' && k != 'v' && k != 'c'; }
+static bool has_ptrs(char k) { return k != 'r' && k != 'b' && k != 'v' && k != 'c' && k != 'k'; }
 List *dn_list(int64_t len, const char *desc) {   // desc describes the elements
     List *l = dn_alloc(sizeof(List), true);
     l->len = l->cap = len;
@@ -217,6 +218,7 @@ static int slot_cmp(const void *a, const void *b, char k) {
         case 'r': { double x = *(double *)a, y = *(double *)b; return (x > y) - (x < y); }
         case 't': return strcmp(*(char **)a, *(char **)b);
         case 'b': return *(bool *)a - *(bool *)b;
+        case 'k': return !dn_color_eq(*(Num *)a, *(Num *)b);
         default: { const Vec2 *x = a, *y = b; return x->x != y->x || x->y != y->y; }
     }
 }
@@ -426,6 +428,7 @@ char *dn_text_of(const void *slot, const char *d) {
         case 'b': return *(const bool *)slot ? "true" : "false";
         case 't': return *(char *const *)slot;
         case 'c': return complex_text(*(const Vec2 *)slot);
+        case 'k': return color_text(*(const Num *)slot);
         case 's': return struct_text(*(Slot *const *)slot, d);
         case '{': return map_text(*(struct Map *const *)slot, d);
         case 'v': {

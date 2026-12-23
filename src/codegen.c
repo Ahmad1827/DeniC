@@ -1,5 +1,6 @@
 // DeniC code generator: type checks the program and emits LLVM IR.
 #include "denic.h"
+#include "../runtime/color.h"
 #include <llvm-c/Analysis.h>
 #include <llvm-c/Core.h>
 #include <llvm-c/IRReader.h>
@@ -17,12 +18,12 @@ typedef LLVMTypeRef LT;
 typedef LLVMBasicBlockRef BB;
 
 // ---------- types ----------
-typedef enum { K_NONE, K_NUM, K_REAL, K_BOOL, K_TEXT, K_VEC2, K_MAT, K_LIST, K_EMPTY, K_CINT, K_CFLOAT, K_COMPLEX, K_STRUCT, K_MAP } Kind;
+typedef enum { K_NONE, K_NUM, K_REAL, K_BOOL, K_TEXT, K_VEC2, K_MAT, K_LIST, K_EMPTY, K_CINT, K_CFLOAT, K_COMPLEX, K_STRUCT, K_MAP, K_COLOR } Kind;
 typedef struct Type { Kind k; struct Type *elem, *key, *next; char *name, *desc; LT ll; TypeDef *def; } Type;
 static Type NONE = {.k = K_NONE, .name = "nothing"}, NUM = {.k = K_NUM, .name = "num", .desc = "n"}, REAL = {.k = K_REAL, .name = "real", .desc = "r"},
     BOOL = {.k = K_BOOL, .name = "bool", .desc = "b"}, TEXT = {.k = K_TEXT, .name = "text", .desc = "t"}, VEC2 = {.k = K_VEC2, .name = "vec2", .desc = "v"},
     MAT = {.k = K_MAT, .name = "mat", .desc = "m"}, EMPTY = {.k = K_EMPTY, .name = "an empty list", .desc = "[n"},
-    COMPLEX = {.k = K_COMPLEX, .name = "complex", .desc = "c"}, CINT = {.k = K_CINT, .name = "int"}, CFLOAT = {.k = K_CFLOAT, .name = "float"};
+    COMPLEX = {.k = K_COMPLEX, .name = "complex", .desc = "c"}, COLOR = {.k = K_COLOR, .name = "color", .desc = "k"}, CINT = {.k = K_CINT, .name = "int"}, CFLOAT = {.k = K_CFLOAT, .name = "float"};
 static Type *lists, *maps;
 static Program *prog;
 typedef struct { Type *t; V v; } Val;
@@ -54,17 +55,17 @@ static Type *resolve(TypeRef *r, bool ext) {
         return map_of(k, resolve(r->elem, false));
     }
     if (r->elem) return list_of(resolve(r->elem, false));
-    Type *all[] = {&NUM, &REAL, &BOOL, &TEXT, &VEC2, &MAT, &COMPLEX};
+    Type *all[] = {&NUM, &REAL, &BOOL, &TEXT, &VEC2, &MAT, &COMPLEX, &COLOR};
     for (TypeDef *d = prog->types; d; d = d->next) if (!strcmp(d->name, r->name)) return d->cg;
-    for (int i = 0; i < 7; i++) if (!strcmp(all[i]->name, r->name)) return all[i];
+    for (int i = 0; i < 8; i++) if (!strcmp(all[i]->name, r->name)) return all[i];
     if (ext && !strcmp(r->name, "int")) return &CINT;
     if (ext && !strcmp(r->name, "float")) return &CFLOAT;
     if (!strcmp(r->name, "vec")) return list_of(&REAL);
     if (!strcmp(r->name, "int") || !strcmp(r->name, "float"))
         error_at(r->pos, "DeniC has 'num' (exact) and 'real' (fast, approximate) instead of '%s'", r->name);
-    error_at(r->pos, "I don't know the type '%s'; the types are num, real, complex, bool, text, vec2, vec, mat, lists like [num], maps like {text: num}, and your own structs and enums", r->name);
+    error_at(r->pos, "I don't know the type '%s'; the types are num, real, complex, bool, text, color, vec2, vec, mat, lists like [num], maps like {text: num}, and your own structs and enums", r->name);
 }
-static int stride(Type *t) { return t->k == K_NUM || t->k == K_VEC2 || t->k == K_COMPLEX ? 16 : 8; }
+static int stride(Type *t) { return t->k == K_NUM || t->k == K_VEC2 || t->k == K_COMPLEX || t->k == K_COLOR ? 16 : 8; }
 
 // ---------- symbols and function context ----------
 typedef enum { Y_VALUE, Y_MEM, Y_CELL } SymKind;
@@ -194,13 +195,22 @@ static V storage(Type *t, bool cell, const char *name) {
 // ---------- conversions ----------
 static bool is_scalar(Type *t) { return t->k == K_NUM || t->k == K_REAL; }
 static bool can_coerce(Type *a, Type *b) {
-    if (b->k == K_COMPLEX && is_scalar(a)) return true;
+    if ((b->k == K_COMPLEX && is_scalar(a)) || (b->k == K_COLOR && a->k == K_TEXT)) return true;
     if (a->k == K_LIST && b->k == K_LIST && b->elem->k == K_COMPLEX && is_scalar(a->elem)) return true;
     return a == b || (a->k == K_NUM && b->k == K_REAL) || (a->k == K_EMPTY && b->k == K_LIST) ||
         (a->k == K_LIST && b->k == K_LIST && a->elem->k == K_NUM && b->elem->k == K_REAL);
 }
+static V color_const(Color4 c) { int64_t h[2]; memcpy(h, &c, sizeof h); return num_const(h[0], h[1]); }
+static V text_color(V text, Pos p) {   // "red" or "#ff8800"
+    V s = LLVMIsAGlobalVariable(text) ? LLVMGetInitializer(text) : NULL;
+    size_t n; Color4 c;
+    if (!s || !LLVMIsConstantString(s)) return RT("dn_color", text);
+    if (!color_named(LLVMGetAsString(s, &n), &c)) error_at(p, "I don't know the color \"%s\"; use a name like \"red\" or a code like \"#ff8800\"", LLVMGetAsString(s, &n));
+    return color_const(c);
+}
 static V coerce(Val a, Type *t, Pos p) {
     if (a.t == t) return a.v;
+    if (t->k == K_COLOR && a.t->k == K_TEXT) return text_color(a.v, p);
     if (t->k == K_COMPLEX && is_scalar(a.t)) return pair(tvec2, coerce(a, &REAL, p), cr(0));
     if (t->k == K_LIST && t->elem->k == K_COMPLEX && a.t->k == K_LIST && is_scalar(a.t->elem)) return RT("dn_list_complex", coerce(a, list_of(&REAL), p));
     if (a.t->k == K_NUM && t->k == K_REAL) {
@@ -274,7 +284,17 @@ static V fop(int op, V a, V b) {
 }
 static Val arith(int op, Val a, Val b, Pos p) {
     Kind x = a.t->k, y = b.t->k;
-    if (x == K_TEXT || y == K_TEXT) {
+    if ((x == K_COLOR || y == K_COLOR) && (x == K_TEXT || y == K_TEXT) && op == OP_ADD)
+        error_at(p, "to add colors, write c + rgb(20, 20, 20); to put a color in a text, write \"{c}\"");
+    if (x == K_COLOR || y == K_COLOR) {
+        if ((op == OP_ADD || op == OP_SUB) && can_coerce(a.t, &COLOR) && can_coerce(b.t, &COLOR))
+            return (Val){&COLOR, RT("dn_color_add", coerce(a, &COLOR, p), coerce(b, &COLOR, p), cr(op == OP_ADD ? 1 : -1))};
+        if (x == K_COLOR && is_scalar(b.t) && (op == OP_MUL || op == OP_DIV)) {
+            V k = coerce(b, &REAL, p);
+            return (Val){&COLOR, RT("dn_color_scale", a.v, op == OP_MUL ? k : LLVMBuildFDiv(B, cr(1), k, ""))};
+        }
+        if (y == K_COLOR && is_scalar(a.t) && op == OP_MUL) return (Val){&COLOR, RT("dn_color_scale", b.v, coerce(a, &REAL, p))};
+    } else if (x == K_TEXT || y == K_TEXT) {
         if (op == OP_ADD) return (Val){&TEXT, RT("dn_concat", to_text(a), to_text(b))};
     } else if ((x == K_COMPLEX || y == K_COMPLEX) && can_coerce(a.t, &COMPLEX) && can_coerce(b.t, &COMPLEX) && op != OP_MOD) {
         return (Val){&COMPLEX, RT("dn_c_op", coerce(a, &COMPLEX, p), coerce(b, &COMPLEX, p), ci32(op))};
@@ -321,6 +341,8 @@ static V compare(int op, Val a, Val b, Pos p) {
     if (eq) {
         V r = NULL;
         if (a.t->k == K_BOOL && b.t->k == K_BOOL) return LLVMBuildICmp(B, ip[i], a.v, b.v, "");
+        if ((a.t->k == K_COLOR && can_coerce(b.t, &COLOR)) || (b.t->k == K_COLOR && can_coerce(a.t, &COLOR))) r = RT("dn_color_eq", coerce(a, &COLOR, p), coerce(b, &COLOR, p));
+        else
         if (a.t->k == b.t->k && a.t == b.t && (a.t->k == K_STRUCT || a.t->k == K_MAP)) r = RT("dn_eq", a.v, b.v, cstr(a.t->desc));
         else if ((a.t->k == K_COMPLEX && can_coerce(b.t, &COMPLEX)) || (b.t->k == K_COMPLEX && can_coerce(a.t, &COMPLEX))) {
             V x = coerce(a, &COMPLEX, p), y = coerce(b, &COMPLEX, p);
@@ -339,6 +361,7 @@ static V compare(int op, Val a, Val b, Pos p) {
 static V close_to(Val a, Val b, Pos p) {
     if (is_scalar(a.t) && is_scalar(b.t) && (a.t->k == K_REAL || b.t->k == K_REAL)) return RT("dn_close", coerce(a, &REAL, p), coerce(b, &REAL, p));
     if ((a.t->k == K_VEC2 && b.t->k == K_VEC2) || (a.t->k == K_COMPLEX && b.t->k == K_COMPLEX)) return LLVMBuildAnd(B, RT("dn_close", part(a.v, 0), part(b.v, 0)), RT("dn_close", part(a.v, 1), part(b.v, 1)), "");
+    if ((a.t->k == K_COLOR && can_coerce(b.t, &COLOR)) || (b.t->k == K_COLOR && can_coerce(a.t, &COLOR))) return RT("dn_color_close", coerce(a, &COLOR, p), coerce(b, &COLOR, p));
     return compare(OP_EQ, a, b, p);
 }
 
@@ -545,6 +568,7 @@ static Val gen_field(Expr *e) {
     if (a.t->k == K_MAP && !strcmp(f, "len")) return (Val){&NUM, int_num(load(i64, a.v))};
     if (a.t->k == K_VEC2 && !strcmp(f, "x")) return (Val){&REAL, part(a.v, 0)};
     if (a.t->k == K_VEC2 && !strcmp(f, "y")) return (Val){&REAL, part(a.v, 1)};
+    if (a.t->k == K_COLOR && strlen(f) == 1 && strchr("rgba", *f)) return (Val){&REAL, RT("dn_color_part", a.v, ci32(strchr("rgba", *f) - "rgba"))};
     if ((a.t->k == K_LIST || a.t->k == K_EMPTY) && !strcmp(f, "len")) return (Val){&NUM, int_num(load(i64, a.v))};
     if (a.t->k == K_TEXT && !strcmp(f, "len")) return (Val){&NUM, int_num(RT("dn_text_len", a.v))};
     if (a.t->k == K_MAT && !strcmp(f, "rows")) return (Val){&NUM, int_num(load(i64, a.v))};
@@ -565,6 +589,7 @@ static Val gen(Expr *e, Type *want) {
             if (!strcmp(e->s, "pi")) return (Val){&REAL, cr(M_PI)};
             if (!strcmp(e->s, "tau")) return (Val){&REAL, cr(2 * M_PI)};
             if (!strcmp(e->s, "e")) return (Val){&REAL, cr(M_E)};
+            if (!strcmp(e->s, "none")) return (Val){&COLOR, num_const(0, 0)};
             if (find_func(e->s)) error_at(e->pos, "%s is a function: call it with %s(...)", e->s, e->s);
             error_at(e->pos, "I don't know '%s'; declare it with var or let", e->s);
         }
@@ -946,6 +971,10 @@ static bool gen_builtin2(Expr *e, Type *want, Val *out) {
         if (IS("arg")) OUT(&REAL, libm("atan2", 2, (V[]){part(z, 1), part(z, 0)}));
         OUT(&COMPLEX, pair(tvec2, part(z, 0), LLVMBuildFNeg(B, part(z, 1), "")));
     }
+    if (IS("rgb")) { need(e, 3, "rgb(red, green, blue), each from 0 to 255"); V a = as(x[0], &REAL), b = as(x[1], &REAL), c = as(x[2], &REAL); OUT(&COLOR, RT("dn_color_rgb", a, b, c)); }
+    if (IS("hue")) { need(e, 1, "hue(degrees): 0 is red, 120 green, 240 blue"); OUT(&COLOR, RT("dn_color_hue", as(x[0], &REAL))); }
+    if (IS("fade")) { need(e, 2, "fade(color, 0.5)"); V a = as(x[0], &COLOR), b = as(x[1], &REAL); OUT(&COLOR, RT("dn_color_fade", a, b)); }
+    if (IS("mix")) { need(e, 3, "mix(color, color, 0.5)"); V a = as(x[0], &COLOR), b = as(x[1], &COLOR), c = as(x[2], &REAL); OUT(&COLOR, RT("dn_color_mix", a, b, c)); }
     if (IS("fft") || IS("ifft")) { need(e, 1, fmt_str("%s(list)", f)); OUT(list_of(&COMPLEX), RT("dn_fft", as(x[0], list_of(&COMPLEX)), cb(IS("ifft")))); }
     if (IS("roots")) { need(e, 1, "roots([1, 0, -4]) for x^2 - 4"); OUT(list_of(&COMPLEX), RT("dn_roots", as(x[0], list_of(&REAL)))); }
     if (IS("read_file")) { need(e, 1, "read_file(path)"); OUT(&TEXT, RT("dn_read_file", as(x[0], &TEXT))); }
@@ -1166,10 +1195,10 @@ static Val gen_builtin(Expr *e, Type *want) {
     error_at(e->pos, "I don't know a function called '%s'", f);
 }
 
-// Game functions live in runtime/game.c. Signature letters: v vec2, r real, t text, n whole number; result b, r, v or - for nothing.
+// Game functions live in runtime/game.c. Signature letters: v vec2, r real, t text, k color, n whole number; result b, r, v or - for nothing.
 static const struct { const char *name, *sig; } game_fns[] = {
     {"window.start", "-nnt"}, {"window.open", "b"}, {"window.dt", "r"}, {"window.time", "r"}, {"window.close", "-"}, {"window.screenshot", "-t"},
-    {"draw.clear", "-t"}, {"draw.circle", "-vrt"}, {"draw.triangle", "-vvvt"}, {"draw.image", "-tvr"}, {"sound.tone", "-rr"}, {"sound.play", "-t"}, {"key.released", "bt"}, {"draw.ring", "-vrrt"}, {"draw.rect", "-vvt"}, {"draw.line", "-vvrt"}, {"draw.heart", "-vrt"}, {"draw.text", "-tvrt"}, {"draw.text_width", "rtr"},
+    {"draw.clear", "-k"}, {"draw.circle", "-vrk"}, {"draw.triangle", "-vvvk"}, {"draw.image", "-tvr"}, {"sound.tone", "-rr"}, {"sound.play", "-t"}, {"key.released", "bt"}, {"draw.ring", "-vrrk"}, {"draw.rect", "-vvk"}, {"draw.line", "-vvrk"}, {"draw.heart", "-vrk"}, {"draw.text", "-tvrk"}, {"draw.text_width", "rtr"},
     {"key.down", "bt"}, {"key.pressed", "bt"}, {"mouse.pos", "v"}, {"mouse.down", "b"}, {"mouse.pressed", "b"},
 };
 static bool is_game(const char *s) { return !strcmp(s, "window") || !strcmp(s, "draw") || !strcmp(s, "key") || !strcmp(s, "mouse") || !strcmp(s, "sound"); }
@@ -1184,6 +1213,7 @@ static Val gen_game(Expr *e) {
             case 'v': { V a = as(e->args[j], &VEC2); v[k++] = part(a, 0); v[k++] = part(a, 1); break; }
             case 'r': v[k++] = as(e->args[j], &REAL); break;
             case 't': v[k++] = as(e->args[j], &TEXT); break;
+            case 'k': v[k++] = RT("dn_color_rgba", as(e->args[j], &COLOR)); break;
             default:  v[k++] = as_int(e->args[j]); break;
         }
         for (unsigned j = 0; j < k; j++) t[j] = LLVMTypeOf(v[j]);
@@ -1340,6 +1370,16 @@ static V solver(Stmt *s, Sym **v, int n, int k, int method) {
             r[i] = residual(s, &NUM);
         }
         out = RT("dn_num_div", RT("dn_num_sub", num_const(0, 1), r[0]), RT("dn_num_sub", r[1], r[0]));
+    } else if (t->k == K_COLOR) {   // exact, if every channel is linear in this variable
+        V sides = alloca_(LLVMArrayType2(tnum, 4));
+        for (int i = 0; i < 2; i++) {
+            float x = i ? 255 : 0;
+            cx.scope = NULL;
+            bind(v, n, vars, k, color_const((Color4){x, x, x, 255}));
+            LLVMBuildStore(B, as(s->a, &COLOR), offset(sides, 32L * i));
+            LLVMBuildStore(B, as(s->b, &COLOR), offset(sides, 32L * i + 16));
+        }
+        out = RT("dn_color_solve", sides);
     } else error_at(s->pos, "no method");
     LLVMBuildStore(B, out, load(ptr, offset(vars, 8L * k)));
     LLVMBuildRetVoid(B);
@@ -1910,7 +1950,7 @@ static void check_default(TypeDef *d, TypeDef *start, int depth) {   // a defaul
     for (int i = 0; i < d->v[0].n; i++) { Type *t = resolve(d->v[0].types[i], false); if (t->k == K_STRUCT) check_default(t->def, start, depth + 1); }
 }
 static void setup_defs(void) {
-    static const char *taken[] = {"num", "real", "complex", "bool", "text", "vec2", "vec", "mat", NULL};
+    static const char *taken[] = {"num", "real", "complex", "bool", "text", "vec2", "vec", "mat", "color", NULL};
     int id = 0;
     for (TypeDef *d = prog->types; d; d = d->next) {
         for (int i = 0; taken[i]; i++) if (!strcmp(d->name, taken[i])) error_at(d->pos, "%s is already a DeniC type", d->name);
@@ -1951,7 +1991,7 @@ static void setup_types(void) {
     tlist = LLVMStructTypeInContext(C, (LT[]){i64, i64, ptr}, 3, false);
     tcell = LLVMArrayType2(i64, 32);
     NONE.ll = tvoid; NUM.ll = tnum; REAL.ll = f64; BOOL.ll = i1; TEXT.ll = ptr; VEC2.ll = tvec2; MAT.ll = ptr; EMPTY.ll = ptr;
-    COMPLEX.ll = tvec2; CINT.ll = i32; CFLOAT.ll = LLVMFloatTypeInContext(C);
+    COMPLEX.ll = tvec2; COLOR.ll = tnum; CINT.ll = i32; CFLOAT.ll = LLVMFloatTypeInContext(C);
 }
 static void check_llvm(LLVMBool bad, char *msg, const char *what) { if (bad) { fprintf(stderr, "denic: %s: %s\n", what, msg); exit(1); } }
 

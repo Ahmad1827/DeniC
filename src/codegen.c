@@ -996,9 +996,12 @@ static bool gen_builtin2(Expr *e, Type *want, Val *out) {
     if (IS("code")) { need(e, 2, "art.code(\"name\")"); V a = as(x[0], &ART); OUT(&TEXT, RT("dn_art_code", a, as(x[1], &TEXT))); }
     if (IS("show")) { need(e, 1, "show(art)"); RT("dn_show", as(x[0], &ART)); OUT(&NONE, NULL); }
     if (IS("save")) {
-        if (e->n != 3) need(e, 2, "art.save(\"heart.png\"), or art.save(\"heart.png\", scale)");
-        V a = as(x[0], &ART), path = as(x[1], &TEXT);
-        RT("dn_art_save", a, path, e->n == 3 ? as_int(x[2]) : ci(1));
+        if (e->n < 2 || e->n > 4) need(e, 2, "art.save(\"heart.png\", scale), or frames.save(\"heart.gif\", scale, frames_per_second)");
+        Val a = value(x[0], NULL);
+        bool many = a.t == list_of(&ART);
+        if (!many) coerce(a, &ART, x[0]->pos);
+        V path = as(x[1], &TEXT), scale = e->n > 2 ? as_int(x[2]) : ci(1), fps = e->n > 3 ? as(x[3], &REAL) : cr(10);
+        RT("dn_art_save", many ? load(ptr, offset(a.v, 16)) : slot_of(a.v), many ? load(i64, a.v) : ci(1), path, scale, fps);
         OUT(&NONE, NULL);
     }
     if (IS("fft") || IS("ifft")) { need(e, 1, fmt_str("%s(list)", f)); OUT(list_of(&COMPLEX), RT("dn_fft", as(x[0], list_of(&COMPLEX)), cb(IS("ifft")))); }

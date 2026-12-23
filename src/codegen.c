@@ -396,7 +396,8 @@ static Val gen_if(Expr *e, Type *want) {
     at(yes); Val a = value(e->b, want); yes = LLVMGetInsertBlock(B);
     at(no); Val b = value(e->c, want); no = LLVMGetInsertBlock(B);
     Type *t = can_coerce(a.t, b.t) ? b.t : a.t;
-    if (!can_coerce(a.t, b.t) && !can_coerce(b.t, a.t)) error_at(e->pos, "both sides of this if must have the same type, but they are %s and %s", a.t->name, b.t->name);
+    if (want && want->k == K_COLOR && t->k == K_TEXT) t = want;      // the names are checked now, not when they are used
+    if (!can_coerce(a.t, t) || !can_coerce(b.t, t)) error_at(e->pos, "both sides of this if must have the same type, but they are %s and %s", a.t->name, b.t->name);
     at(yes); V va = coerce(a, t, e->pos); yes = LLVMGetInsertBlock(B); LLVMBuildBr(B, end);
     at(no); V vb = coerce(b, t, e->pos); no = LLVMGetInsertBlock(B); LLVMBuildBr(B, end);
     at(end);
@@ -1324,6 +1325,7 @@ static void collect_ids(Expr *e, NameList **l) {
 static void find_bonded(Stmt *s, NameList **l) {
     if (!s) return;
     if (s->kind == S_BOND) { collect_ids(s->a, l); collect_ids(s->b, l); }
+    if (s->kind == S_ART) for (int i = -1; i < s->art->n; i++) { Expr id = {.kind = E_ID, .s = i < 0 ? s->names[0] : s->art->names[i]}; collect_ids(&id, l); }
     if (s->kind == S_WHY) for (int i = 0; i < s->n; i++) { Expr id = {.kind = E_ID, .s = s->names[i]}; collect_ids(&id, l); }
     find_bonded(s->body, l); find_bonded(s->other, l);
     for (int i = 0; i < s->nlist; i++) find_bonded(s->list[i], l);
@@ -1475,24 +1477,24 @@ static void compile_bond(Stmt *s, Sym **v, int n, V out[9]) {
     V all[] = {ci32(n), table, check, resid, ci32(s->op), ci32(kind), ci32(lhs), ci32(s->pos.line), cstr(s->text)};
     memcpy(out, all, sizeof all);
 }
-static void gen_bond(Stmt *s) {
-    NameList *ids = NULL;
-    collect_ids(s->a, &ids); collect_ids(s->b, &ids);
-    Sym *v[64]; int n = 0, free = 0;
+static bool here(Sym *y) { return y->block == cx.block && (cx.top || cx.block != 0); }
+static int bond_syms(Stmt *s, NameList *ids, Sym **v, int n, int *free) {   // adds to the n already in v
     for (NameList *l = ids; l; l = l->next) {
         Sym *y = lookup(l->name);
-        if (!y) continue;    // pi, e, or an error reported below
+        bool have = false;
+        for (int i = 0; i < n; i++) have |= v[i] == y;
+        if (!y || have) continue;    // pi, e, or an error reported elsewhere
         if (n == 64) error_at(s->pos, "this bond has too many variables");
         if (y->kind == Y_CELL) {
-            if (y->block != cx.block || (!cx.top && cx.block == 0)) error_at(s->pos, "%s was created in a different block; a bond belongs right next to its variables", y->name);
-            free++;
+            if (!here(y)) error_at(s->pos, "%s was created in a different block; a bond belongs right next to its variables", y->name);
+            ++*free;
         } else if (!y->constant) error_at(s->pos, "%s can't be used in this bond", y->name);
         v[n++] = y;
     }
-    V a[10];
-    compile_bond(s, v, n, a + 1);
-    if (!free) error_at(s->pos, "a bond needs at least one variable declared with var");
-    V arr = a[0] = alloca_(LLVMArrayType2(ptr, (unsigned)n));
+    return n;
+}
+static V bond_cells(Sym **v, int n) {
+    V arr = alloca_(LLVMArrayType2(ptr, (unsigned)n));
     for (int i = 0; i < n; i++) {
         V cell = v[i]->v;
         if (v[i]->kind != Y_CELL) {
@@ -1502,6 +1504,65 @@ static void gen_bond(Stmt *s) {
         }
         LLVMBuildStore(B, cell, offset(arr, 8L * i));
     }
+    return arr;
+}
+// Bonds about pictures: heart[x, y] == ... holds for every pixel. x and y are names for its place.
+static bool is_pixels(Expr *e) {
+    if (e->kind != E_INDEX || !e->c || e->a->kind != E_ID || e->b->kind != E_ID || e->c->kind != E_ID) return false;
+    Sym *y = lookup(e->a->s);
+    return y && y->t->k == K_ART;
+}
+static bool only_size(Expr *e, const char *art) {    // does e use this art for nothing but its width and height?
+    if (!e) return true;
+    if (e->kind == E_ID) return strcmp(e->s, art) != 0;
+    if (e->kind == E_FIELD && e->a->kind == E_ID && (!strcmp(e->s, "width") || !strcmp(e->s, "height"))) return true;
+    if (!(e->kind == E_CALL && e->a->kind == E_ID) && !only_size(e->a, art)) return false;
+    if (!only_size(e->b, art) || !only_size(e->c, art)) return false;
+    for (int i = 0; i < e->n; i++) if (!only_size(e->args[i], art)) return false;
+    return true;
+}
+enum { INKS = 1, PLACES, PIXELS };     // runtime/bond.c uses the same numbers
+static void gen_pixel_bond(Stmt *s) {
+    Expr *l = s->a, *r = s->b;
+    const char *x = l->b->s, *y = l->c->s;
+    if (!strcmp(x, y)) error_at(l->c->pos, "the two directions need different names, for example: %s[x, y]", l->a->s);
+    Sym *art = lookup(l->a->s), *from = r->kind == E_INDEX && r->c && r->a->kind == E_ID && strcmp(r->a->s, x) && strcmp(r->a->s, y) ? lookup(r->a->s) : NULL;
+    if (art->kind != Y_CELL) error_at(l->a->pos, "%s must be a variable declared with var or art", art->name);
+    if (!here(art)) error_at(s->pos, "%s was created in a different block; a bond belongs right next to its variables", art->name);
+    bool places = from && from->t->k == K_ART && from->kind == Y_CELL, mirror = places && from == art;
+    if (!only_size(mirror ? r->b : r, art->name) || (mirror && !only_size(r->c, art->name)))
+        error_at(r->pos, "%s can't be worked out from itself, except by a mirror, for example: bond %s[%s, %s] == %s[%s.width - 1 - %s, %s]", art->name, art->name, x, y, art->name, art->name, x, y);
+    NameList *ids = NULL, *used = NULL;
+    if (mirror) { collect_ids(r->b, &ids); collect_ids(r->c, &ids); } else collect_ids(r, &ids);
+    for (; ids; ids = ids->next) if (strcmp(ids->name, x) && strcmp(ids->name, y)) { NameList *k = xalloc(sizeof *k); *k = (NameList){ids->name, used}; used = k; }
+    Sym *v[64] = {art, from};
+    int free = 0, n = bond_syms(s, used, v, places && !mirror ? 2 : 1, &free);
+    if (places && !here(from)) error_at(s->pos, "%s was created in a different block; a bond belongs right next to its variables", from->name);
+    if (mirror) for (int i = 1; i < n; i++) if (v[i]->kind == Y_CELL) error_at(r->pos, "a mirror has to stay in its place, but %s can change; use let for it", v[i]->name);
+    V fn = LLVMAddFunction(M, "pixel", LLVMFunctionType(tvoid, (LT[]){ptr, i64, i64, ptr}, 4, false));
+    Ctx old = enter(fn, &NONE);
+    bind(v, n, LLVMGetParam(fn, 0), -1, NULL);
+    cx.block = next_block++;
+    declare((char *)x, &NUM, Y_VALUE, int_num(LLVMGetParam(fn, 1)), true, l->b->pos);
+    declare((char *)y, &NUM, Y_VALUE, int_num(LLVMGetParam(fn, 2)), true, l->c->pos);
+    V out = LLVMGetParam(fn, 3);
+    if (places) { V px = as_int(r->b), py = as_int(r->c); LLVMBuildStore(B, px, out); LLVMBuildStore(B, py, offset(out, 8)); }
+    else LLVMBuildStore(B, as(r, &COLOR), out);
+    LLVMBuildRetVoid(B);
+    leave(old);
+    V cells = bond_cells(v, n);
+    if (mirror) RT("dn_mirror", cells, ci32(n), fn, ci32(s->pos.line), cstr(s->text));
+    else RT("dn_picture", cells, ci32(n), ci32(places ? PLACES : PIXELS), fn, ci32(s->pos.line), cstr(s->text));
+}
+static void gen_bond(Stmt *s) {
+    if (s->op == BOND_EQUAL && is_pixels(s->a)) { gen_pixel_bond(s); return; }
+    NameList *ids = NULL;
+    collect_ids(s->a, &ids); collect_ids(s->b, &ids);
+    Sym *v[64]; int free = 0, n = bond_syms(s, ids, v, 0, &free);
+    V a[10];
+    compile_bond(s, v, n, a + 1);
+    if (!free) error_at(s->pos, "a bond needs at least one variable declared with var");
+    a[0] = bond_cells(v, n);
     call_rt("dn_bond", 10, a);
 }
 static void register_bonds(TypeDef *d, int id) {    // bonds inside a struct: their variables are its fields
@@ -1658,27 +1719,35 @@ static V table_of(LT t, V *items, int n) {    // a constant array
     LLVMSetLinkage(g, LLVMInternalLinkage);
     return g;
 }
+static bool is_color(const char *n) { Sym *y = lookup(n); return y && (y->t->k == K_COLOR || y->t->k == K_TEXT); }
 static void gen_art(Stmt *s) {    // art heart 8 by 7 { rows of pixels }
-    Drawing *d = s->art;
+    Drawing *d = read_drawing(s->text, s->pos, is_color);
     LT i16 = LLVMInt16TypeInContext(C);
+    Sym **v = xalloc(sizeof(Sym *) * (size_t)(d->n + 1));      // the art, and the colors it follows
+    int nv = 1;
     V *names = xalloc(sizeof(V) * (size_t)(d->n + 1)), *dots = xalloc(sizeof(V) * (size_t)(d->w * d->h + 1)), colors = alloca_(LLVMArrayType2(tnum, (unsigned)d->n + 1));
     for (int i = 0; i < d->n; i++) {
         const char *n = d->names[i];
         Sym *y = lookup(n);
         Color4 c;
-        V v;
+        V c_;
         if (y && y->t->k != K_COLOR && y->t->k != K_TEXT) error_at(d->npos[i], "%s is %s, not a color", n, y->t->name);
-        if (y) v = coerce((Val){y->t, read_sym(y)}, &COLOR, d->npos[i]);
-        else if (color_named(n, &c)) v = color_const(c);      // red, blue, ...
+        if (y && y->kind == Y_CELL && here(y)) {     // the art follows it, so it may get its value later
+            v[nv++] = y;
+            c_ = LLVMBuildSelect(B, LLVMBuildICmp(B, LLVMIntEQ, load(i8, offset(y->v, 16)), LLVMConstInt(i8, 0, false), ""), num_const(0, 0),
+                y->t->k == K_COLOR ? load(tnum, y->v) : num_const(0, 0), "");
+        } else if (y) c_ = coerce((Val){y->t, read_sym(y)}, &COLOR, d->npos[i]);
+        else if (color_named(n, &c)) c_ = color_const(c);      // red, blue, ...
         else error_at(d->npos[i], "I don't know the color '%s'; create it first, for example: var %s: color = \"red\"", n, n);
-        LLVMBuildStore(B, v, offset(colors, 16L * i));
+        LLVMBuildStore(B, c_, offset(colors, 16L * i));
         names[i] = cstr(n);
     }
     for (int i = 0; i < d->w * d->h; i++) dots[i] = LLVMConstInt(i16, d->dots[i], false);
     V w = s->a ? as_int(s->a) : ci(-1), h = s->b ? as_int(s->b) : ci(-1);
     if (s->a && d->w && LLVMIsConstant(w) && LLVMIsConstant(h) && (d->w > LLVMConstIntGetSExtValue(w) || d->h > LLVMConstIntGetSExtValue(h)))
         error_at(s->pos, "this drawing is %d by %d pixels, which doesn't fit in %ld by %ld", d->w, d->h, (long)LLVMConstIntGetSExtValue(w), (long)LLVMConstIntGetSExtValue(h));
-    new_var(s, 0, &ART, RT("dn_art_make", w, h, table_of(i16, dots, d->w * d->h), ci(d->w | (long)d->h << 32), colors, table_of(ptr, names, d->n)));
+    v[0] = new_var(s, 0, &ART, RT("dn_art_make", w, h, table_of(i16, dots, d->w * d->h), ci(d->w | (long)d->h << 32), colors, table_of(ptr, names, d->n)));
+    if (nv > 1) RT("dn_picture", bond_cells(v, nv), ci32(nv), ci32(INKS), LLVMConstNull(ptr), ci32(s->pos.line), cstr(fmt_str("%s and its colors", s->names[0])));
 }
 static void gen_paint(Stmt *s) {  // heart[x, y] = color
     if (s->n) error_at(s->pos, "'keeping' only makes sense for a variable or a field in a bond");
@@ -1687,7 +1756,9 @@ static void gen_paint(Stmt *s) {  // heart[x, y] = color
     Place p = open_place(e->a, false);
     if (p.t->k != K_ART) error_at(e->pos, "items of %s can't be changed", p.t->name);
     V c = coerce(v, &COLOR, s->b->pos), x = as_int(e->b), y = as_int(e->c);
-    RT("dn_art_put", load(ptr, p.addr), x, y, c, ci32(0));
+    Sym *ink = s->b->kind == E_ID && !s->op && e->a->kind == E_ID ? lookup(s->b->s) : NULL;    // painting with a variable keeps the link to it
+    bool linked = ink && ink->kind == Y_CELL && p.root->kind == Y_CELL;
+    RT("dn_art_put", load(ptr, p.addr), x, y, c, linked ? RT("dn_ink", p.root->v, ink->v) : ci32(0));
     close_place(p, NULL, 0, 0);
 }
 static void gen_set(Stmt *s) {

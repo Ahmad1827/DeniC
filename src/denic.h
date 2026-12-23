@@ -67,7 +67,7 @@ struct Stmt {
     Stmt *body, *other;
     Stmt **list; int nlist;           // S_BLOCK; S_MATCH: list[i] is the body of arms[i]
     Arm *arms;
-    char *text;                       // S_BOND: source text; `other` is the next part of 0 <= x <= 9
+    char *text;                       // S_ART: the rows; S_BOND: source text; `other` is the next part of 0 <= x <= 9
 };
 typedef enum { F_FN, F_MATH, F_DIVIDE, F_EXTERN } FuncKind;
 typedef struct Func Func;
@@ -92,6 +92,7 @@ typedef struct TypeDef { Pos pos; char *name; bool is_enum; VariantDef *v; int n
 typedef struct { Func *funcs; TypeDef *types; Stmt *top; } Program;
 Program parse(int file);
 Expr *parse_embedded(const char *text, Pos pos);
+Drawing *read_drawing(const char *text, Pos pos, bool (*is_color)(const char *name));
 
 // ---------- symbolic math (symbolic.c) ----------
 Func *find_func(const char *name);

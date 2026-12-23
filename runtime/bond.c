@@ -24,6 +24,7 @@ struct Cell {
     int64_t npast, cappast, limit, shared;   // shared: an imagined future comes back to this many entries of `past`
     uint64_t seen, fixed, changed, moved;
     Cause why;
+    struct Mirror *mirrors; struct Links *links;     // for art
 };
 _Static_assert(sizeof(Cell) <= 256 && offsetof(Cell, known) == 16, "layout used by codegen.c");
 typedef struct {
@@ -34,6 +35,8 @@ typedef struct {
     char rkind;                  // what resid gives: 'n', 'r', 'v' or 'c'
     int lhs, line;               // lhs: variable alone on the left side, or -1
     const char *text;
+    int pic;                     // a bond about pictures: see "living pictures"
+    void (*pixel)(Cell **, int64_t x, int64_t y, void *out);
 } Rule;
 struct Bond {
     Rule r;
@@ -63,7 +66,7 @@ void dn_const_cell(Cell *c, const Slot *v, const char *name, const char *desc) {
 _Noreturn void dn_unknown(const char *name) { dn_fail("%s has no value yet", name); }
 
 // ---------- groups: everything connected through bonds ----------
-typedef struct { Cell **c; int n; Bond **b; int nb; } Group;
+typedef struct { Cell **c; int n; Bond **b; int nb; bool draft; } Group;   // draft: pictures can wait, nobody looks yet
 static Group group_of(Cell *c) {
     Group g = {0};
     int cc = 8, cb = 8;
@@ -107,11 +110,124 @@ static void worked_out(Cell *t, uint64_t s, Cause why) {
     t->fixed = t->changed = s; t->moved = tx;
     t->why = why;
 }
+
+// ---------- living pictures ----------
+// These bonds hold for every pixel at once. vars[0] is the art on the left; it follows the others.
+enum { INKS = 1,      // its pixels show the current colors of the variables they were painted with
+       PLACES,        // art[x, y] == other[.., ..], where vars[1] is the other one. Works both ways
+       PIXELS };      // art[x, y] == any color
+typedef struct Mirror { void (*pixel)(Cell **, int64_t, int64_t, void *); Cell **vars; struct Mirror *next; } Mirror;
+typedef struct Links { int64_t w, h, next[]; } Links;     // rings of pixels of one art that are always the same
+
+static Num color_in(const Cell *c) { return *c->desc == 't' ? dn_color(c->val.t) : c->val.n; }
+static bool same_pixel(Pixel a, Pixel b) { return a.rgba == b.rgba && a.ink == b.ink; }
+static Pixel wanted(const Bond *b, int64_t x, int64_t y) {
+    if (b->r.pic == PLACES) { int64_t at[2]; b->r.pixel(b->vars, x, y, at); return pixel_at(b->vars[1]->val.a, at[0], at[1]); }
+    Num c;
+    b->r.pixel(b->vars, x, y, &c);
+    return (Pixel){dn_color_rgba(c), 0};
+}
+static Art *with_inks(const Bond *b, Art *a) {     // the same art if nothing changes, otherwise a new one
+    Art *r = a;
+    for (int k = 1; k < b->n; k++) {
+        if (!b->vars[k]->known) continue;
+        Pixel p = {dn_color_rgba(color_in(b->vars[k])), ink_of(b->vars[k]->name)};
+        for (int64_t i = 0; i < a->w * a->h; i++) if (r->px[i].ink == p.ink && r->px[i].rgba != p.rgba) { if (r == a) r = art_copy(a); r->px[i] = p; }
+    }
+    return r;
+}
+static Art *worked_art(const Bond *b) {    // what the art on the left should be
+    Art *a = b->vars[0]->val.a;
+    if (b->r.pic == INKS) return with_inks(b, a);
+    Art *r = art_new(a->w, a->h);
+    for (int64_t y = 0; y < a->h; y++) for (int64_t x = 0; x < a->w; x++) r->px[y * a->w + x] = wanted(b, x, y);
+    return r;
+}
+static bool holds(const Bond *b) {
+    if (!b->r.pic) return b->r.check(b->vars);
+    Art *a = b->vars[0]->val.a;
+    if (b->r.pic == INKS) return with_inks(b, a) == a;
+    for (int64_t y = 0; y < a->h; y++) for (int64_t x = 0; x < a->w; x++) if (!same_pixel(wanted(b, x, y), a->px[y * a->w + x])) return false;
+    return true;
+}
+static int64_t ring_root(int64_t *up, int64_t i) { while (up[i] != i) i = up[i] = up[up[i]]; return i; }
+static void link_pixels(Cell *c, Art *a) {
+    Links *l = dn_alloc(sizeof(Links) + 8 * (size_t)(a->w * a->h), false);
+    int64_t *up = dn_alloc(8 * (size_t)(a->w * a->h) + 8, false);
+    l->w = a->w; l->h = a->h;
+    for (int64_t i = 0; i < a->w * a->h; i++) l->next[i] = up[i] = i;
+    Slot was = c->val;
+    c->val.a = a;       // the bond may ask for its width
+    for (Mirror *m = c->mirrors; m; m = m->next) for (int64_t y = 0; y < a->h; y++) for (int64_t x = 0; x < a->w; x++) {
+        int64_t at[2], i = y * a->w + x, j;
+        m->pixel(m->vars, x, y, at);
+        if (!inside(a, at[0], at[1])) continue;
+        j = at[1] * a->w + at[0];
+        if (ring_root(up, i) == ring_root(up, j)) continue;
+        up[ring_root(up, i)] = ring_root(up, j);
+        int64_t t = l->next[i]; l->next[i] = l->next[j]; l->next[j] = t;     // joins two rings
+    }
+    c->val = was;
+    c->links = l;
+}
+// An art on its way into a variable: named pixels take the current colors, and mirrored pixels follow the one that changed.
+static Art *art_fit(Cell *c, const Art *old, Art *a) {
+    for (int i = 0; i < c->nbonds; i++) if (c->bonds[i]->r.pic == INKS && c->bonds[i]->vars[0] == c) a = with_inks(c->bonds[i], a);
+    if (!c->mirrors) return a;
+    if (!c->links || c->links->w != a->w || c->links->h != a->h) link_pixels(c, a);
+    if (old && (old->w != a->w || old->h != a->h)) old = NULL;
+    const int64_t *next = c->links->next;
+    Art *r = a;
+    for (int64_t i = 0; i < a->w * a->h; i++) {
+        int64_t best = i, j = i; int score = -1; bool first = true, same = true;
+        do {
+            int now = 2 * (!old || !same_pixel(old->px[j], a->px[j])) + !blank(a->px[j]);     // new paint, erased, old paint, empty
+            if (now > score) { score = now; best = j; }
+            first &= j >= i; same &= same_pixel(a->px[j], a->px[i]);
+        } while (first && (j = next[j]) != i);
+        if (!first || same) continue;      // each ring once, from its first pixel
+        if (r == a) r = art_copy(a);
+        j = i;
+        do r->px[j] = a->px[best]; while ((j = next[j]) != i);
+    }
+    return r;
+}
+static void put_value(Cell *c, Slot v) {
+    if (*c->desc == 'a') v.a = art_fit(c, c->known ? c->val.a : NULL, v.a);
+    c->val = v;
+}
+static void follow_art(Bond *b, uint64_t s) {      // the art on the left follows
+    Cell *t = b->vars[0];
+    put_value(t, (Slot){.a = worked_art(b)});
+    worked_out(t, s, (Cause){.how = BY_BOND, .bond = b, .n = 1});
+    b->used = s;
+}
+static void lead_art(Bond *b, uint64_t s) {        // the art on the left was changed: what does that mean for the others?
+    Cell *t = b->vars[0], *o = b->n > 1 ? b->vars[1] : NULL;
+    b->used = s;
+    if (holds(b)) return;
+    if (b->r.pic == PIXELS) dn_fail("%s is worked out by the bond on line %d (%s), so it can't be painted itself", t->name, b->r.line, b->r.text);
+    if (b->r.pic == PLACES && o->fixed != s) {
+        Art *a = t->val.a, *r = art_copy(o->val.a);
+        for (int64_t y = 0; y < a->h; y++) for (int64_t x = 0; x < a->w; x++) {
+            int64_t at[2];
+            b->r.pixel(b->vars, x, y, at);
+            if (inside(r, at[0], at[1]) && !same_pixel(a->px[y * a->w + x], pixel_at(o->val.a, at[0], at[1]))) r->px[at[1] * r->w + at[0]] = a->px[y * a->w + x];
+        }
+        put_value(o, (Slot){.a = r});
+        worked_out(o, s, (Cause){.how = BY_BOND, .bond = b, .n = 1});
+    }
+    t->val.a = worked_art(b);     // one pixel there may be several here, and pixels from outside stay empty
+}
 static void solve_for(Bond *b, int k, uint64_t s) {
+    if (b->r.pic) { follow_art(b, s); return; }
     Cell *t = b->vars[k];
     if (!b->r.solve[k]) dn_fail("can't work out %s from the bond on line %d (%s); if it is exact, try declaring it as real", t->name, b->r.line, b->r.text);
+    Slot was = t->val, v;
     b->r.solve[k](b->vars);
-    if (!b->r.check(b->vars)) dn_fail("no value of %s fits the bond on line %d (%s)", t->name, b->r.line, b->r.text);
+    v = t->val; t->val = was;
+    put_value(t, v);
+    if (!holds(b)) dn_fail("no value of %s fits the bond on line %d (%s)", t->name, b->r.line, b->r.text);
     worked_out(t, s, (Cause){.how = BY_BOND, .bond = b, .n = 1});
     b->used = s;
 }
@@ -128,7 +244,7 @@ static char *names_of(Cell **x, int k) {
 static bool all_hold(Bond **e, int k) {
     Trap t;
     if (TRAPPED(t)) return false;
-    for (int i = 0; i < k; i++) if (!e[i]->r.check(e[i]->vars)) { trap = t.outer; return false; }
+    for (int i = 0; i < k; i++) if (!holds(e[i])) { trap = t.outer; return false; }
     trap = t.outer;
     return true;
 }
@@ -374,10 +490,19 @@ static void settle(Group g, uint64_t s) {
                 if (!v->known) { unknown++; uk = k; }
                 else if (v->fixed != s) { free++; fk = k; }
             }
-            if (!touched) continue;
+            if (!touched || (b->r.pic && g.draft)) continue;
+            if (b->r.pic) {
+                bool known = b->vars[0]->known;
+                if (!known) dn_fail("%s needs a size before the bond on line %d, for example: var %s = art(16, 16)", b->vars[0]->name, b->r.line, b->vars[0]->name);
+                if (unknown && b->r.pic != INKS) continue;       // it waits; a color without a value just isn't seen
+                if (b->vars[0]->fixed != s) { lead[nl++] = b; continue; }
+                lead_art(b, s);
+                progress = true;
+                continue;
+            }
             if (unknown > 1) { pair = true; continue; }
             if (unknown == 1) solve_for(b, uk, s);
-            else if (!free) { if (!b->r.check(b->vars)) dn_fail("this contradicts the bond on line %d (%s)", b->r.line, b->r.text); b->used = s; }
+            else if (!free) { if (!holds(b)) dn_fail("this contradicts the bond on line %d (%s)", b->r.line, b->r.text); b->used = s; }
             else if (free == 1) solve_for(b, fk, s);
             else if (leads(b, s)) { lead[nl++] = b; continue; }
             else { stuck = b; continue; }
@@ -388,7 +513,7 @@ static void settle(Group g, uint64_t s) {
         if (pair && solve_block(g, s, UNKNOWN, NULL)) continue;
         if (!stuck) break;
         // Several variables could change: first ask if the bonds leave only one answer, then keep what the program set itself.
-        if (stuck->r.check(stuck->vars)) { stuck->used = s; continue; }
+        if (holds(stuck)) { stuck->used = s; continue; }
         if (solve_block(g, s, MOVABLE, stuck) || solve_block(g, s, DERIVED, stuck)) continue;
         const char *a = NULL;
         for (int k = 0; k < stuck->n && !a; k++) if (!stuck->vars[k]->constant && stuck->vars[k]->fixed != s) a = stuck->vars[k]->name;
@@ -397,7 +522,7 @@ static void settle(Group g, uint64_t s) {
     for (int i = 0; i < g.nb; i++) {     // a variable may have changed again after its bond was used
         Bond *b = g.b[i]; bool ready = b->r.kind == EQUAL && b->used == s;
         for (int k = 0; k < b->n && ready; k++) ready = b->vars[k]->known;
-        if (ready && !b->r.check(b->vars)) dn_fail("this contradicts the bond on line %d (%s)", b->r.line, b->r.text);
+        if (ready && !holds(b)) dn_fail("this contradicts the bond on line %d (%s)", b->r.line, b->r.text);
     }
     pool_used = mark;
 }
@@ -407,7 +532,7 @@ static Bond *broken_limit(Group g, uint64_t s) {
         if (b->r.kind != LIMIT) continue;
         bool known = true, touched = b->fresh == s;
         for (int k = 0; k < b->n; k++) { known &= b->vars[k]->known; touched |= b->vars[k]->changed == s; }
-        if (known && touched && !b->r.check(b->vars)) return b;
+        if (known && touched && !holds(b)) return b;
     }
     return NULL;
 }
@@ -426,7 +551,8 @@ static uint64_t change(Group g, const Change *in) {
         for (int i = 0; i < g.n; i++) if (hold[i]) g.c[i]->fixed = s;
         if (in->fresh) in->fresh->fresh = s;
         for (int i = 0; i < n; i++) {
-            c[i]->val = v[i]; c[i]->known = true; c[i]->given = in->given;
+            put_value(c[i], v[i]);
+            c[i]->known = true; c[i]->given = in->given;
             c[i]->fixed = c[i]->changed = s; c[i]->moved = tx; c[i]->why = why[i];
         }
         settle(g, s);
@@ -447,7 +573,7 @@ static uint64_t change(Group g, const Change *in) {
         Cell *t = b->vars[k];
         Cause through = t->why;
         b->r.solve[k](b->vars);
-        if (!b->r.check(b->vars)) dn_fail("no value of %s fits the limit on line %d (%s)", t->name, b->r.line, b->r.text);
+        if (!holds(b)) dn_fail("no value of %s fits the limit on line %d (%s)", t->name, b->r.line, b->r.text);
         if (j >= 0) {
             if (!why[j].limit) why[j].asked = v[j];
             why[j].limit = b;
@@ -498,12 +624,12 @@ static void move(Group g, const Change *in) {
         bool ready = true;
         for (int k = 0; k < b->n; k++) ready &= b->vars[k]->known || b->vars[k] == t;
         if (!ready) continue;
-        if (!t->known || (t->fixed != s && !b->r.check(b->vars))) {
+        if (!t->known || (t->fixed != s && !holds(b))) {
             bool *hold = TEMP(bool, g.n);
             for (int k = 0; k < g.n; k++) hold[k] = g.c[k]->fixed == s;
             grant(g, b, hold, &s);
         }
-        if (t->known && b->r.check(b->vars)) for (int k = 0; k < b->n; k++) b->vars[k]->fixed = s;
+        if (t->known && holds(b)) for (int k = 0; k < b->n; k++) b->vars[k]->fixed = s;
     }
     pool_used = mark;
 }
@@ -541,7 +667,8 @@ void dn_cell_set(Cell *c, const Slot *v, Cell **keep, int nkeep) {
     Cause why = {.how = BY_SET, .line = dn_line};
     if (!c->nbonds) {
         if (c->remember && c->known) { State old = state_of(c); push_past(c, &old, NULL); }
-        c->val = *v; c->known = c->given = true; c->moved = tx; c->why = why;
+        put_value(c, *v);
+        c->known = c->given = true; c->moved = tx; c->why = why;
         return;
     }
     Group g = group_of(c);
@@ -611,11 +738,11 @@ static void enforce(Group g, Bond *b) {   // a new bond: make it true, or fail
     Change ch = {.hold = hold, .fresh = b};
     int k = -1;
     if (b->r.kind == EQUAL) {
-        if (!unknown && b->r.check(b->vars)) return;
+        if (!unknown && holds(b)) return;
         k = unknown == 1 ? uk : unknown ? -1 : b->r.lhs;
         if (!unknown && k < 0) dn_fail("the current values don't satisfy this bond (%s)", b->r.text);
     } else if (b->r.kind == LIMIT) {
-        if (unknown || b->r.check(b->vars)) return;
+        if (unknown || holds(b)) return;
         k = vars == 1 ? only : b->r.lhs;
         if (k < 0 || !b->r.solve[k]) dn_fail("the current values are outside this limit (%s)", b->r.text);
         Cell *t = b->vars[k];
@@ -630,7 +757,7 @@ static void enforce(Group g, Bond *b) {   // a new bond: make it true, or fail
     if (b->r.kind == EQUAL) for (int i = 0; i < g.n; i++) for (int j = 0; j < b->n; j++) if (b->vars[j] == g.c[i] && j != k && g.c[i]->known) hold[i] = true;
     move(g, &ch);
 }
-void dn_bond(Cell **vars, int n, void (**solve)(Cell **), bool (*check)(Cell **), void (*resid)(Cell **, Slot *), int kind, int rkind, int lhs, int line, const char *text) {
+static void add_bond(Cell **vars, int n, Rule r) {
     Bond *b = NEW(Bond, 1);
     b->vars = NEW(Cell *, n);
     Cell *some = NULL;
@@ -650,7 +777,7 @@ void dn_bond(Cell **vars, int n, void (**solve)(Cell **), bool (*check)(Cell **)
         }
         c->bonds[c->nbonds++] = b;
     }
-    b->r = (Rule){solve, check, resid, kind, (char)rkind, lhs, line, text};
+    b->r = r;
     b->n = n; b->id = ++bond_id;
     if (!some) return;
     tx++;
@@ -658,6 +785,39 @@ void dn_bond(Cell **vars, int n, void (**solve)(Cell **), bool (*check)(Cell **)
     State *old = save_states(g);
     enforce(g, b);
     remember(g, old);
+}
+void dn_bond(Cell **vars, int n, void (**solve)(Cell **), bool (*check)(Cell **), void (*resid)(Cell **, Slot *), int kind, int rkind, int lhs, int line, const char *text) {
+    add_bond(vars, n, (Rule){solve, check, resid, kind, (char)rkind, lhs, line, text, 0, NULL});
+}
+void dn_picture(Cell **vars, int n, int pic, void (*pixel)(Cell **, int64_t, int64_t, void *), int line, const char *text) {
+    add_bond(vars, n, (Rule){.kind = EQUAL, .line = line, .text = text, .pic = pic, .pixel = pixel});
+}
+void dn_mirror(Cell **vars, int n, void (*pixel)(Cell **, int64_t, int64_t, void *), int line, const char *text) {   // art[x, y] == the same art[.., ..]
+    Cell *c = vars[0];
+    Mirror *m = NEW(Mirror, 1), **end = &c->mirrors;
+    Bond *b = NEW(Bond, 1);       // only to explain where the pixels come from
+    *b = (Bond){.r = {.kind = EQUAL, .line = line, .text = text}, .vars = NEW(Cell *, 1), .n = 1};
+    b->vars[0] = c;
+    m->pixel = pixel; m->vars = NEW(Cell *, n);
+    for (int i = 0; i < n; i++) { m->vars[i] = vars[i]; if (vars[i]->constant) { m->vars[i] = NEW(Cell, 1); *m->vars[i] = *vars[i]; } }
+    while (*end) end = &(*end)->next;
+    *end = m;
+    c->links = NULL;
+    if (!c->known) return;
+    Slot v = {.a = art_fit(c, NULL, c->val.a)};
+    if (v.a == c->val.a) return;
+    tx++;
+    Group g = group_of(c);
+    State *old = save_states(g);
+    Cause why = {.how = BY_BOND, .bond = b, .n = 1};
+    move(g, &(Change){.c = &c, .v = &v, .why = &why, .n = 1});
+    remember(g, old);
+}
+// Painting with a variable that the art is bonded to keeps the link: its ink.
+uint32_t dn_ink(const Cell *art, const Cell *color) {
+    for (int i = 0; i < art->nbonds; i++) if (art->bonds[i]->r.pic == INKS && art->bonds[i]->vars[0] == art)
+        for (int k = 1; k < art->bonds[i]->n; k++) if (art->bonds[i]->vars[k] == color) return ink_of(color->name);
+    return 0;
 }
 
 // ---------- bonds inside structs ----------
@@ -668,7 +828,7 @@ void dn_type_bond(int type, const int *fields, int n, void (**solve)(Cell **), b
     Variant *v = &types[type].v[0];
     v->rules = realloc(v->rules, sizeof(FieldRule) * (size_t)(v->nrules + 1));
     Rule *r = malloc(sizeof *r);
-    *r = (Rule){solve, check, resid, kind, (char)rkind, lhs, line, text};
+    *r = (Rule){solve, check, resid, kind, (char)rkind, lhs, line, text, 0, NULL};
     v->rules[v->nrules++] = (FieldRule){r, fields, n};
     if (kind != LIMIT) for (int i = 0; i < n; i++) v->bonded |= 1l << (fields[i] + 1);   // without a value until worked out
 }
@@ -725,14 +885,16 @@ void dn_struct_set(Slot *s, const char *desc, int field, int64_t keep) {   // th
 }
 
 // ---------- time: bond x' == speed ----------
-typedef struct { Group g; Cell **c; Bond **rate; State *base; Cause *why; int n, dim; double dt; } Flow;
+typedef struct { Group g; Cell **c; Bond **rate; State *base; Cause *why; int n, dim; double dt; bool drafts; } Flow;
 static int dim_of(const Cell *c) { return *c->desc == 'r' ? 1 : 2; }
-static void flow_to(Flow *f, const double *y) {   // every moving variable at once, then whatever depends on them
+static void flow_to(Flow *f, const double *y, bool draft) {   // every moving variable at once, then whatever depends on them
     size_t mark = pool_used;
     Slot *v = TEMP(Slot, f->n);
     for (int i = 0; i < f->n; i++) { v[i].v.x = *y++; if (dim_of(f->c[i]) == 2) v[i].v.y = *y++; }
     restore(f->g, f->base);
-    move(f->g, &(Change){.c = f->c, .v = v, .why = f->why, .n = f->n, .given = true});
+    Group g = f->g;
+    g.draft = draft && f->drafts;
+    move(g, &(Change){.c = f->c, .v = v, .why = f->why, .n = f->n, .given = true});
     pool_used = mark;
 }
 static void flow_read(Flow *f, double *y) { for (int i = 0; i < f->n; i++) { *y++ = f->c[i]->val.v.x; if (dim_of(f->c[i]) == 2) *y++ = f->c[i]->val.v.y; } }
@@ -751,7 +913,7 @@ static void runge_kutta(Flow *f, const double *y, double h, double *out) {
     static const double at[] = {0, 0.5, 0.5, 1};
     for (int s = 0; s < 4; s++) {
         for (int i = 0; i < m; i++) p[i] = y[i] + (s ? at[s] * h * k[s - 1][i] : 0);
-        flow_to(f, p);
+        flow_to(f, p, true);
         flow_speed(f, k[s]);
     }
     for (int i = 0; i < m; i++) out[i] = y[i] + h / 6 * (k[0][i] + 2 * k[1][i] + 2 * k[2][i] + k[3][i]);
@@ -760,7 +922,8 @@ static void flow_group(Flow *f) {
     State *start = save_states(f->g);    // kept by memory
     size_t mark = pool_used;
     f->base = temp_states(f->g);
-    f->dim = 0;
+    f->dim = 0; f->drafts = true;
+    for (int i = 0; i < f->g.nb; i++) if (!f->g.b[i]->r.pic) for (int k = 0; k < f->g.b[i]->n; k++) f->drafts &= *f->g.b[i]->vars[k]->desc != 'a';
     for (int i = 0; i < f->n; i++) f->dim += dim_of(f->c[i]);
     int m = f->dim;
     double y[m], one[m], half[m], two[m], done = 0, h = f->dt, least = fabs(f->dt) / 65536;
@@ -778,7 +941,7 @@ static void flow_group(Flow *f) {
         for (int i = 0; i < m; i++) two[i] += (two[i] - one[i]) / 15;     // cancels the largest part of the error
         double left = f->dt - done;
         done = h == left ? f->dt : done + h;
-        flow_to(f, two);
+        flow_to(f, two, false);
         for (int i = 0; i < f->g.n; i++) f->base[i] = state_of(f->g.c[i]);
         flow_read(f, y);
         if (err < 0.01) h *= 2;
@@ -809,7 +972,10 @@ void dn_flow(Cell **c, int n, double dt) {
 }
 
 // ---------- why ----------
-static char *shown(const Cell *c, const Slot *v) { return dn_text_of(v, c->desc); }
+static char *shown(const Cell *c, const Slot *v) {
+    if (*c->desc != 'a') return dn_text_of(v, c->desc);
+    return dn_concat(dn_concat("art of ", dn_num_text((Num){v->a->w, 1})), dn_concat(" by ", dn_concat(dn_num_text((Num){v->a->h, 1}), " pixels")));
+}
 static void explain(Cell *c, int depth, uint64_t s) {
     printf("%*s%s ", depth * 2, "", c->name);
     c->seen = s;

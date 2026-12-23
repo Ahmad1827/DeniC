@@ -10,7 +10,7 @@ typedef struct { double x, y; } Vec2;
 typedef struct { int64_t len, cap; char *data; } List;
 typedef struct { int64_t r, c; double a[]; } Mat;
 // Every DeniC value fits in one slot.
-typedef union { Num n; double r; bool b; char *t; Vec2 v; List *l; Mat *m; } Slot;
+typedef union { Num n; double r; bool b; char *t; Vec2 v; List *l; Mat *m; struct Art *a; } Slot;
 
 _Noreturn void dn_fail(const char *fmt, ...);
 void *dn_alloc(size_t size, bool has_pointers);

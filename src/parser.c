@@ -332,13 +332,13 @@ static Stmt *bond(bool wish) {   // after the word `bond` or `wish`
     }
     return head;
 }
-// Rows of pixels: `. r r .`, or `.rr.` if every color has a name of one letter.
-static Drawing *drawing(Token *tok) {
+// Rows of pixels: `. r r .`, or `.rr.` if every color has a name of one letter. A row such as `ink` is one pixel if
+// that is a color. Without is_color the variables aren't known yet, and names holds every name that may be meant.
+Drawing *read_drawing(const char *p, Pos pos, bool (*is_color)(const char *name)) {
     Drawing *d = xalloc(sizeof *d);
     int nn = 0, nd = 0, cap = 0, *widths = NULL, nw = 0;
     unsigned short *all = NULL;       // the rows one after another, each as long as it was written
-    Pos pos = tok->pos;
-    const char *p = tok->s, *line = p - pos.col;
+    const char *line = p - pos.col;
     while (*p) {
         const char *end = p + strcspn(p, "\n;"), *stop = end, *c = strstr(p, "//");
         if (c && c < end) stop = c, end = c + strcspn(c, "\n");
@@ -347,6 +347,10 @@ static Drawing *drawing(Token *tok) {
         bool spaced = false;
         int w = 0;
         for (const char *q = p; q < stop; q++) spaced |= *q == ' ' || *q == '\t';
+        if (!spaced && stop > p + 1) {
+            char *row = fmt_str("%.*s", (int)(stop - p), p);
+            if (is_color) spaced = is_color(row); else { PUSH(d->npos, nn, pos); PUSH(d->names, d->n, row); }
+        }
         while (p < stop) {
             size_t k = 1;
             if (spaced) k = strcspn(p, " \t\r\n;/"); else while ((p[k] & 0xC0) == 0x80) k++;
@@ -383,8 +387,9 @@ static void art(Stmt *s) {   // after the word `art`
     char *nm = ident("a name");
     PUSH(s->names, s->n, nm);
     if (t->kind != T_DRAWING) { s->a = expr(); expect("by"); s->b = expr(); }
-    if (t->kind == T_DRAWING) s->art = drawing(t++);
-    else s->art = xalloc(sizeof(Drawing));
+    s->text = "";
+    if (t->kind == T_DRAWING) { s->text = t->s; s->pos = t->pos; t++; }
+    s->art = read_drawing(s->text, s->pos, NULL);
 }
 static Stmt *stmt(void) {
     Stmt *s = new_stmt(S_EXPR);

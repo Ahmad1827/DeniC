@@ -1,0 +1,3 @@
+art a 4 by 4
+art b 4 by 4
+bond a[x, y] == b[x / 2, y]

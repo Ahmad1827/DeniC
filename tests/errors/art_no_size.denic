@@ -1,0 +1,2 @@
+var a: art
+bond a[x, y] == rgb(x, y, 0)

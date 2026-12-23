@@ -1,0 +1,1 @@
+line 3: a is worked out by the bond on line 2 (a[x, y] == rgb(x, y, 0)), so it can't be painted itself

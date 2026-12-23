@@ -1,0 +1,107 @@
+// Living pictures: art that follows its colors, its mirrors and other art.
+var r, d: color
+bond d == r * 0.7                       // the shadow is always a darker red
+art heart 7 by 6 {
+    .rr.
+    rrrr
+    drrr
+    .drr
+    ..dr
+    ...d
+}
+bond heart[x, y] == heart[6 - x, y]     // draw one half, the other follows
+print(heart, heart[3, 3])
+r = "#e63946"
+print(heart[3, 3], heart[4, 4], heart[3, 5])
+d = "#30569a"
+print(heart[3, 3], heart[4, 4], heart[3, 5])
+heart[0, 0] = r                         // still linked to r, on both sides
+heart[1, 1] = "white"                   // just a color
+r = "green"
+print(heart[0, 0], heart[6, 0], heart[1, 1], heart[5, 1])
+why heart
+
+// Whole pictures: what changed wins, and named pixels show their color of now.
+let before = heart
+r = "red"
+heart = before
+print(before[0, 0], heart[0, 0])
+heart = heart.paste(art(2, 1, "yellow"), 5, 2)
+print(heart)
+heart = art(heart.width, 2, "pink")     // another size: the mirror still works
+heart[0, 1] = none
+print(heart)
+
+// Another art: a reflection, in both directions.
+let k = "black"
+art arrow { kk..; .kk.; ..kk }
+var water = art(4, 3)
+bond water[x, y] == arrow[x, arrow.height - 1 - y]
+print(water)
+water[3, 2] = "red"
+print(arrow)
+
+// Zoom: one pixel there is four here.
+var big = art(9, 6)
+bond big[x, y] == arrow[floor(x / 2), floor(y / 2)]
+big[1, 5] = "blue"
+print(big)
+print(water[0, 0], arrow[0, 2])
+big[8, 0] = "red"                       // outside of the arrow: stays empty
+print(big[8, 0])
+
+// Drawing with equations, moving with time.
+var t: real = 0
+bond t' == 1
+let size = 5
+var moon = art(size, size)
+bond moon[x, y] == if (x - t)^2 + (y - 2)^2 <= 4 then "white" else none
+print(moon)
+flow 3
+print(moon)
+imagine { moon[0, 0] = "red" } else { print("the moon can't be painted") }
+imagine { flow -3; print(moon[0, 2]) }
+print(moon[0, 2], moon[4, 2])
+
+// Two mirrors make a kaleidoscope.
+art flower 6 by 6
+bond flower[x, y] == flower[5 - x, y]
+bond flower[x, y] == flower[y, x]
+flower[0, 1] = "red"
+flower[2, 2] = "pink"
+print(flower)
+flower[5, 4] = none
+print(flower)
+
+// Memory: every stroke can be taken back, with everything that followed it.
+var ink: color = "blue"
+remember art sheet 4 by 2 { ink }
+bond sheet[x, y] == sheet[3 - x, y]
+var copy = art(4, 2)
+bond copy[x, y] == sheet[x, y] * 0.5
+sheet[1, 1] = ink
+ink = "red"
+sheet[0, 0] = none
+print(sheet, sheet.changes)
+print(copy)
+rewind sheet
+print(sheet)
+rewind sheet by 2
+print(sheet, ink)
+print(copy)
+
+fn badge(base: color) -> art {
+    var c, dark: color
+    bond dark == c * 0.5
+    art b 4 by 1 { c dark }
+    bond b[x, y] == b[3 - x, y]
+    c = base
+    return b
+}
+print(badge("#204060"), badge("white")[1, 0])
+
+let pixel = heart[1, 1]                 // a color can come from an art
+var seen: color
+bond seen == arrow[0, 0]
+arrow[0, 0] = "orange"
+print(pixel, seen)

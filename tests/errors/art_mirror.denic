@@ -1,3 +1,0 @@
-var m = 3
-art a 4 by 4
-bond a[x, y] == a[m - x, y]

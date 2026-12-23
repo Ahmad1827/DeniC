@@ -1524,7 +1524,7 @@ static bool only_size(Expr *e, const char *art) {    // does e use this art for 
     for (int i = 0; i < e->n; i++) if (!only_size(e->args[i], art)) return false;
     return true;
 }
-enum { INKS = 1, PLACES, PIXELS };     // runtime/bond.c uses the same numbers
+enum { INKS = 1, PLACES, PIXELS, MIRROR };     // runtime/bond.c uses the same numbers
 static void gen_pixel_bond(Stmt *s) {
     Expr *l = s->a, *r = s->b;
     const char *x = l->b->s, *y = l->c->s;
@@ -1541,7 +1541,6 @@ static void gen_pixel_bond(Stmt *s) {
     Sym *v[64] = {art, from};
     int free = 0, n = bond_syms(s, used, v, places && !mirror ? 2 : 1, &free);
     if (places && !here(from)) error_at(s->pos, "%s was created in a different block; a bond belongs right next to its variables", from->name);
-    if (mirror) for (int i = 1; i < n; i++) if (v[i]->kind == Y_CELL) error_at(r->pos, "a mirror has to stay in its place, but %s can change; use let for it", v[i]->name);
     V fn = LLVMAddFunction(M, "pixel", LLVMFunctionType(tvoid, (LT[]){ptr, i64, i64, ptr}, 4, false));
     Ctx old = enter(fn, &NONE);
     bind(v, n, LLVMGetParam(fn, 0), -1, NULL);
@@ -1553,9 +1552,7 @@ static void gen_pixel_bond(Stmt *s) {
     else LLVMBuildStore(B, as(r, &COLOR), out);
     LLVMBuildRetVoid(B);
     leave(old);
-    V cells = bond_cells(v, n);
-    if (mirror) RT("dn_mirror", cells, ci32(n), fn, ci32(s->pos.line), cstr(s->text));
-    else RT("dn_picture", cells, ci32(n), ci32(places ? PLACES : PIXELS), fn, ci32(s->pos.line), cstr(s->text));
+    RT("dn_picture", bond_cells(v, n), ci32(n), ci32(mirror ? MIRROR : places ? PLACES : PIXELS), fn, ci32(s->pos.line), cstr(s->text));
 }
 static void gen_bond(Stmt *s) {
     if (s->op == BOND_EQUAL && is_pixels(s->a)) { gen_pixel_bond(s); return; }

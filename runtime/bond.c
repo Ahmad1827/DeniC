@@ -24,7 +24,7 @@ struct Cell {
     int64_t npast, cappast, limit, shared;   // shared: an imagined future comes back to this many entries of `past`
     uint64_t seen, fixed, changed, moved;
     Cause why;
-    struct Mirror *mirrors; struct Links *links;     // for art
+    int nmirrors; struct Links *links;               // for art
 };
 _Static_assert(sizeof(Cell) <= 256 && offsetof(Cell, known) == 16, "layout used by codegen.c");
 typedef struct {
@@ -115,9 +115,9 @@ static void worked_out(Cell *t, uint64_t s, Cause why) {
 // These bonds hold for every pixel at once. vars[0] is the art on the left; it follows the others.
 enum { INKS = 1,      // its pixels show the current colors of the variables they were painted with
        PLACES,        // art[x, y] == other[.., ..], where vars[1] is the other one. Works both ways
-       PIXELS };      // art[x, y] == any color
-typedef struct Mirror { void (*pixel)(Cell **, int64_t, int64_t, void *); Cell **vars; struct Mirror *next; } Mirror;
-typedef struct Links { int64_t w, h, next[]; } Links;     // rings of pixels of one art that are always the same
+       PIXELS,        // art[x, y] == any color
+       MIRROR };      // art[x, y] == the same art[.., ..]: those pixels are always the same
+typedef struct Links { Slot *used; int64_t w, h, next[]; } Links;     // rings of mirrored pixels. used: the variables of the mirrors then
 
 static Num color_in(const Cell *c) { return *c->desc == 't' ? dn_color(c->val.t) : c->val.n; }
 static bool same_pixel(Pixel a, Pixel b) { return a.rgba == b.rgba && a.ink == b.ink; }
@@ -136,9 +136,11 @@ static Art *with_inks(const Bond *b, Art *a) {     // the same art if nothing ch
     }
     return r;
 }
+static Art *art_fit(Cell *c, const Art *old, Art *a);
 static Art *worked_art(const Bond *b) {    // what the art on the left should be
     Art *a = b->vars[0]->val.a;
     if (b->r.pic == INKS) return with_inks(b, a);
+    if (b->r.pic == MIRROR) return art_fit(b->vars[0], NULL, a);
     Art *r = art_new(a->w, a->h);
     for (int64_t y = 0; y < a->h; y++) for (int64_t x = 0; x < a->w; x++) r->px[y * a->w + x] = wanted(b, x, y);
     return r;
@@ -146,21 +148,43 @@ static Art *worked_art(const Bond *b) {    // what the art on the left should be
 static bool holds(const Bond *b) {
     if (!b->r.pic) return b->r.check(b->vars);
     Art *a = b->vars[0]->val.a;
-    if (b->r.pic == INKS) return with_inks(b, a) == a;
+    if (b->r.pic == INKS || b->r.pic == MIRROR) return worked_art(b) == a;
     for (int64_t y = 0; y < a->h; y++) for (int64_t x = 0; x < a->w; x++) if (!same_pixel(wanted(b, x, y), a->px[y * a->w + x])) return false;
     return true;
 }
 static int64_t ring_root(int64_t *up, int64_t i) { while (up[i] != i) i = up[i] = up[up[i]]; return i; }
-static void link_pixels(Cell *c, Art *a) {
-    Links *l = dn_alloc(sizeof(Links) + 8 * (size_t)(a->w * a->h), false);
+static Bond *next_mirror(const Cell *c, int *i) {     // mirrors of this art, except those that wait for a value
+    while (*i < c->nbonds) {
+        Bond *b = c->bonds[(*i)++];
+        bool ready = b->r.pic == MIRROR && b->vars[0] == c;
+        for (int k = 1; k < b->n && ready; k++) ready = b->vars[k]->known;
+        if (ready) return b;
+    }
+    return NULL;
+}
+static Slot *mirror_vars(const Cell *c, const Slot *same_as) {     // NULL if they are as before
+    int n = 0; bool same = same_as != NULL;
+    for (int i = 0; i < c->nbonds; i++) if (c->bonds[i]->r.pic == MIRROR && c->bonds[i]->vars[0] == c) n += c->bonds[i]->n;
+    Slot *s = NEW(Slot, n);
+    n = 0;
+    for (int i = 0; i < c->nbonds; i++) if (c->bonds[i]->r.pic == MIRROR && c->bonds[i]->vars[0] == c) for (int k = 0; k < c->bonds[i]->n; k++, n++) {
+        const Cell *v = c->bonds[i]->vars[k];
+        if (k) s[n] = v->val; else s[n].n.n = c->nmirrors;
+        same = same && !memcmp(&s[n], &same_as[n], sizeof(Slot));
+    }
+    return same ? NULL : s;
+}
+static void link_pixels(Cell *c, Art *a, Slot *used) {
+    Links *l = dn_alloc(sizeof(Links) + 8 * (size_t)(a->w * a->h), true);
     int64_t *up = dn_alloc(8 * (size_t)(a->w * a->h) + 8, false);
-    l->w = a->w; l->h = a->h;
+    l->w = a->w; l->h = a->h; l->used = used;
     for (int64_t i = 0; i < a->w * a->h; i++) l->next[i] = up[i] = i;
     Slot was = c->val;
     c->val.a = a;       // the bond may ask for its width
-    for (Mirror *m = c->mirrors; m; m = m->next) for (int64_t y = 0; y < a->h; y++) for (int64_t x = 0; x < a->w; x++) {
+    int next = 0;
+    for (Bond *m; (m = next_mirror(c, &next));) for (int64_t y = 0; y < a->h; y++) for (int64_t x = 0; x < a->w; x++) {
         int64_t at[2], i = y * a->w + x, j;
-        m->pixel(m->vars, x, y, at);
+        m->r.pixel(m->vars, x, y, at);
         if (!inside(a, at[0], at[1])) continue;
         j = at[1] * a->w + at[0];
         if (ring_root(up, i) == ring_root(up, j)) continue;
@@ -173,8 +197,10 @@ static void link_pixels(Cell *c, Art *a) {
 // An art on its way into a variable: named pixels take the current colors, and mirrored pixels follow the one that changed.
 static Art *art_fit(Cell *c, const Art *old, Art *a) {
     for (int i = 0; i < c->nbonds; i++) if (c->bonds[i]->r.pic == INKS && c->bonds[i]->vars[0] == c) a = with_inks(c->bonds[i], a);
-    if (!c->mirrors) return a;
-    if (!c->links || c->links->w != a->w || c->links->h != a->h) link_pixels(c, a);
+    if (!c->nmirrors) return a;
+    bool sized = c->links && c->links->w == a->w && c->links->h == a->h;
+    Slot *used = mirror_vars(c, sized ? c->links->used : NULL);
+    if (used) { link_pixels(c, a, used); old = NULL; }
     if (old && (old->w != a->w || old->h != a->h)) old = NULL;
     const int64_t *next = c->links->next;
     Art *r = a;
@@ -198,7 +224,9 @@ static void put_value(Cell *c, Slot v) {
 }
 static void follow_art(Bond *b, uint64_t s) {      // the art on the left follows
     Cell *t = b->vars[0];
-    put_value(t, (Slot){.a = worked_art(b)});
+    Art *a = t->val.a, *r = worked_art(b);
+    if (r == a || (r->w == a->w && r->h == a->h && !memcmp(r->px, a->px, art_size(a)))) { t->fixed = b->used = s; return; }     // nothing to see
+    put_value(t, (Slot){.a = r});
     worked_out(t, s, (Cause){.how = BY_BOND, .bond = b, .n = 1});
     b->used = s;
 }
@@ -790,28 +818,8 @@ void dn_bond(Cell **vars, int n, void (**solve)(Cell **), bool (*check)(Cell **)
     add_bond(vars, n, (Rule){solve, check, resid, kind, (char)rkind, lhs, line, text, 0, NULL});
 }
 void dn_picture(Cell **vars, int n, int pic, void (*pixel)(Cell **, int64_t, int64_t, void *), int line, const char *text) {
+    vars[0]->nmirrors += pic == MIRROR;
     add_bond(vars, n, (Rule){.kind = EQUAL, .line = line, .text = text, .pic = pic, .pixel = pixel});
-}
-void dn_mirror(Cell **vars, int n, void (*pixel)(Cell **, int64_t, int64_t, void *), int line, const char *text) {   // art[x, y] == the same art[.., ..]
-    Cell *c = vars[0];
-    Mirror *m = NEW(Mirror, 1), **end = &c->mirrors;
-    Bond *b = NEW(Bond, 1);       // only to explain where the pixels come from
-    *b = (Bond){.r = {.kind = EQUAL, .line = line, .text = text}, .vars = NEW(Cell *, 1), .n = 1};
-    b->vars[0] = c;
-    m->pixel = pixel; m->vars = NEW(Cell *, n);
-    for (int i = 0; i < n; i++) { m->vars[i] = vars[i]; if (vars[i]->constant) { m->vars[i] = NEW(Cell, 1); *m->vars[i] = *vars[i]; } }
-    while (*end) end = &(*end)->next;
-    *end = m;
-    c->links = NULL;
-    if (!c->known) return;
-    Slot v = {.a = art_fit(c, NULL, c->val.a)};
-    if (v.a == c->val.a) return;
-    tx++;
-    Group g = group_of(c);
-    State *old = save_states(g);
-    Cause why = {.how = BY_BOND, .bond = b, .n = 1};
-    move(g, &(Change){.c = &c, .v = &v, .why = &why, .n = 1});
-    remember(g, old);
 }
 // Painting with a variable that the art is bonded to keeps the link: its ink.
 uint32_t dn_ink(const Cell *art, const Cell *color) {

@@ -73,6 +73,26 @@ print(flower)
 flower[5, 4] = none
 print(flower)
 
+// A mirror can move, or be switched off.
+var axis: num
+art row 7 by 1 { k }
+bond row[x, y] == row[2axis - x, y]
+axis = 2
+print(row)
+axis = 3
+print(row)
+remember art plate 5 by 1
+var mirrored = true
+bond plate[x, y] == plate[if mirrored then 4 - x else x, y]
+plate[0, 0] = "red"
+mirrored = false
+plate[1, 0] = "blue"
+print(plate, plate.changes)
+mirrored = true
+print(plate)
+rewind plate by 2                       // the switch itself comes back too
+print(plate, mirrored)
+
 // Memory: every stroke can be taken back, with everything that followed it.
 var ink: color = "blue"
 remember art sheet 4 by 2 { ink }

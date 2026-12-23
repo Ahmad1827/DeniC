@@ -1,0 +1,19 @@
+// Art can be saved as a picture. tests/images.py looks inside the files.
+let r = "red"
+let l: color = "#ff8fb180"
+art heart {
+    .rr.rr.
+    rrlrrrr
+    .rrrrr.
+    ..rrr..
+    ...r...
+}
+heart.save("../build/test_heart.png")
+heart.save("../build/test_heart_big.png", 12)
+write_file("../build/test_heart.txt", text(heart))
+
+var noise = art(41, 29)      // nothing repeats, so nothing can be shortened
+for y in 0..<29 { for x in 0..<41 { noise[x, y] = rgb(x * 6, y * 8, (x * y * 37) % 256) } }
+noise.save("../build/test_noise.png", 2)
+write_file("../build/test_noise.txt", text(noise))
+print(file_exists("../build/test_heart_big.png"))

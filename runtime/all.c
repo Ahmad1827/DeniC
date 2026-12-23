@@ -3,6 +3,7 @@
 #include "rt.c"
 #include "data.c"
 #include "art.c"
+#include "image.c"
 #include "bond.c"
 #include <signal.h>
 

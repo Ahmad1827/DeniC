@@ -994,6 +994,12 @@ static bool gen_builtin2(Expr *e, Type *want, Val *out) {
     if (IS("colors")) { need(e, 1, "art.colors()"); OUT(list_of(&COLOR), RT("dn_art_colors", as(x[0], &ART))); }
     if (IS("code")) { need(e, 2, "art.code(\"name\")"); V a = as(x[0], &ART); OUT(&TEXT, RT("dn_art_code", a, as(x[1], &TEXT))); }
     if (IS("show")) { need(e, 1, "show(art)"); RT("dn_show", as(x[0], &ART)); OUT(&NONE, NULL); }
+    if (IS("save")) {
+        if (e->n != 3) need(e, 2, "art.save(\"heart.png\"), or art.save(\"heart.png\", scale)");
+        V a = as(x[0], &ART), path = as(x[1], &TEXT);
+        RT("dn_art_save", a, path, e->n == 3 ? as_int(x[2]) : ci(1));
+        OUT(&NONE, NULL);
+    }
     if (IS("fft") || IS("ifft")) { need(e, 1, fmt_str("%s(list)", f)); OUT(list_of(&COMPLEX), RT("dn_fft", as(x[0], list_of(&COMPLEX)), cb(IS("ifft")))); }
     if (IS("roots")) { need(e, 1, "roots([1, 0, -4]) for x^2 - 4"); OUT(list_of(&COMPLEX), RT("dn_roots", as(x[0], list_of(&REAL)))); }
     if (IS("read_file")) { need(e, 1, "read_file(path)"); OUT(&TEXT, RT("dn_read_file", as(x[0], &TEXT))); }
@@ -1848,7 +1854,7 @@ static Pos bad_pos; static const char *bad_why;
 static bool pure_func(Func *f);
 static NameList *pure_locals;
 static bool changes_local(Expr *e, NameList *l);
-static const char *impure_fns[] = {"print", "input", "random", "read_file", "write_file", "append_file", "plot", "show", NULL};
+static const char *impure_fns[] = {"print", "input", "random", "read_file", "write_file", "append_file", "plot", "show", "save", NULL};
 static bool impure(Pos p, const char *why) { bad_pos = p; bad_why = why; return false; }
 static bool pure_expr(Expr *e) {
     if (!e) return true;
